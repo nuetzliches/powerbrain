@@ -7,19 +7,36 @@ No TLS, direct access to all services on their native ports.
 ```bash
 cp .env.example .env
 # Edit .env: set PG_PASSWORD
+# Edit .env: set EMBEDDING_PROVIDER_URL (+ EMBEDDING_API_KEY) — required, see below
 
 docker compose up -d
-
-# Pull the embedding model
-docker exec pb-ollama ollama pull nomic-embed-text
-
-# Create Qdrant collections
-for col in pb_general pb_code pb_rules; do
-  curl -s -X PUT "http://localhost:6333/collections/$col" \
-    -H 'Content-Type: application/json' \
-    -d '{"vectors":{"size":768,"distance":"Cosine"}}' && echo " → $col ✓"
-done
+# Qdrant collections are created by the ingestion service on startup.
 ```
+
+Embedding and search depend on an endpoint serving `POST {EMBEDDING_PROVIDER_URL}/v1/embeddings/multivector`
+(model `nutsai-sauerkraut-colbert-115m`, profile `sauerkraut-128-v1`). There is no local fallback —
+Ollama cannot serve this endpoint; it is only used for the LLM (summarization, L0/L1 layers).
+
+### Upgrading a deployment with dense (768d) collections
+
+On startup the ingestion service detects legacy dense collections and re-embeds them from the stored
+(already pseudonymized) payload text, keeping point IDs and payloads. It keeps a frozen copy
+`<name>_dense1` for rollback and then switches the alias (`pb_general` → `pb_general_mv1`, etc.).
+While this runs, ingestion writes get HTTP 503 (`Retry-After: 60`) and `search_knowledge` returns an
+error saying the search index is being migrated; progress is shown under `multivector_migration` in the
+ingestion `/health`. Measured throughput is ~13 texts/s.
+
+To avoid that window, pre-build while the old release is still running, then deploy — only the delta
+is embedded on startup (env: `QDRANT_URL`, `EMBEDDING_PROVIDER_URL`, `EMBEDDING_API_KEY`):
+
+```bash
+python scripts/reindex_multivector.py build      # pre-build *_mv1 next to the live collections
+python scripts/reindex_multivector.py status     # progress / alias state
+python scripts/reindex_multivector.py migrate    # build + delta + alias switch now
+python scripts/reindex_multivector.py rollback --yes   # point the aliases back to *_dense1
+```
+
+Set `MULTIVECTOR_MIGRATION_ON_STARTUP=false` to disable the automatic migration.
 
 Services are available at:
 - MCP Server: `http://localhost:8080/mcp`
@@ -143,7 +160,7 @@ default**:
 
 | Client | Used for | Default trust store |
 |---|---|---|
-| `httpx` | Services' own calls (ingestion, embeddings, OPA, reranker, LLM providers) | certifi's bundled CA list |
+| `httpx` | Services' own calls (ingestion, embeddings, OPA, LLM providers) | certifi's bundled CA list |
 | `httpx2` | The MCP SDK's transport (pb-proxy → MCP servers), from `mcp` 2.0 on | The operating system trust store, via `truststore` |
 
 For deployments that only talk to endpoints with publicly-trusted certificates,
@@ -361,8 +378,11 @@ If you don't need real-time sync, the default setup (static volume mount) contin
 | `FORGEJO_URL` | `http://forgejo.local:3000` | Git server URL (any: Forgejo, GitHub, GitLab, etc.) |
 | `FORGEJO_TOKEN` | (empty) | Git server API token |
 | `VAULT_HMAC_SECRET` | `change-me-in-production` | Vault token signing key |
-| `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model |
-| `RERANKER_ENABLED` | `true` | Enable/disable reranker |
+| `EMBEDDING_PROVIDER_URL` | (empty, required) | Endpoint serving `POST /v1/embeddings/multivector` (profile `sauerkraut-128-v1`) |
+| `EMBEDDING_API_KEY` | (empty) | API key for the embedding endpoint |
+| `MULTIVECTOR_CANDIDATES` | `200` | BM25/MUVERA prefetch candidates per query |
+| `MULTIVECTOR_QUERY_CACHE_SIZE` | `256` | Cached query encodings (mcp-server) |
+| `MULTIVECTOR_MIGRATION_ON_STARTUP` | `true` | Ingestion migrates legacy dense collections on startup |
 | `AUTH_REQUIRED` | `true` | Require API key authentication |
 | `RATE_LIMIT_ENABLED` | `true` | Enable/disable rate limiting |
 | `RATE_LIMIT_ANALYST` | `60` | Requests/minute for analyst role |
@@ -378,7 +398,6 @@ If you don't need real-time sync, the default setup (static volume mount) contin
 ```bash
 curl http://localhost:6333/healthz        # Qdrant
 curl http://localhost:8181/health          # OPA
-curl http://localhost:8082/health          # Reranker
 curl http://localhost:11434/api/tags       # Ollama
 curl http://localhost:9090/-/healthy       # Prometheus
 ```

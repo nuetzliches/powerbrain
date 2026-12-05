@@ -12,7 +12,7 @@ pip install locust
 
 1. Start the full stack:
    ```bash
-   docker compose --profile local-llm --profile local-reranker up -d
+   docker compose --profile local-llm up -d
    ```
 
 2. Run the load test:

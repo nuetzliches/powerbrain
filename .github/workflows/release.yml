@@ -23,8 +23,6 @@ jobs:
             dockerfile: mcp-server/Dockerfile
           - name: ingestion
             dockerfile: ingestion/Dockerfile
-          - name: reranker
-            dockerfile: reranker/Dockerfile
           - name: proxy
             dockerfile: pb-proxy/Dockerfile
           - name: worker
@@ -74,7 +72,6 @@ jobs:
             ```bash
             docker pull ghcr.io/${{ github.repository_owner }}/powerbrain-mcp-server:${{ steps.version.outputs.VERSION }}
             docker pull ghcr.io/${{ github.repository_owner }}/powerbrain-ingestion:${{ steps.version.outputs.VERSION }}
-            docker pull ghcr.io/${{ github.repository_owner }}/powerbrain-reranker:${{ steps.version.outputs.VERSION }}
             docker pull ghcr.io/${{ github.repository_owner }}/powerbrain-proxy:${{ steps.version.outputs.VERSION }}
             docker pull ghcr.io/${{ github.repository_owner }}/powerbrain-worker:${{ steps.version.outputs.VERSION }}
             ```

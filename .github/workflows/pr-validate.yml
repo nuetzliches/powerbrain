@@ -28,19 +28,18 @@ jobs:
               -r pb-proxy/requirements.txt \
               -r worker/requirements.txt \
               fastapi uvicorn pydantic prometheus-client pyyaml python-dotenv &&
-            PYTHONPATH=.:mcp-server:ingestion:reranker:pb-proxy \
+            PYTHONPATH=.:mcp-server:ingestion:pb-proxy \
             python -m pytest \
               shared/tests \
               mcp-server/tests \
               ingestion/tests \
               ingestion/adapters/office365/tests \
-              reranker/tests \
               pb-proxy/tests \
               worker/tests \
               -m 'not integration' \
               --tb=short -q \
               --cov=shared --cov=mcp-server --cov=ingestion \
-              --cov=reranker --cov=pb-proxy --cov=worker \
+              --cov=pb-proxy --cov=worker \
               --cov-report=term-missing:skip-covered \
               --cov-fail-under=68
           "
@@ -81,9 +80,6 @@ jobs:
 
       - name: Build ingestion image
         run: docker build -f ingestion/Dockerfile -t pb-ingestion:pr-test .
-
-      - name: Build reranker image
-        run: docker build -f reranker/Dockerfile -t pb-reranker:pr-test .
 
       - name: Build pb-proxy image
         run: docker build -f pb-proxy/Dockerfile -t pb-proxy:pr-test .
@@ -202,7 +198,7 @@ jobs:
         continue-on-error: true
         run: |
           status=0
-          bandit -r shared/ mcp-server/ ingestion/ reranker/ pb-proxy/ worker/ \
+          bandit -r shared/ mcp-server/ ingestion/ pb-proxy/ worker/ \
             -x '*/tests/*' \
             --severity-level medium \
             -f json -o bandit-report.json || status=$?

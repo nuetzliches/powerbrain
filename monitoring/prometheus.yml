@@ -13,12 +13,6 @@ scrape_configs:
       - targets: ['mcp-server:9091']
     metrics_path: /metrics
 
-  # Reranker – /metrics auf Port 8082
-  - job_name: reranker
-    static_configs:
-      - targets: ['reranker:8082']
-    metrics_path: /metrics
-
   # Ingestion – /metrics auf Port 8081
   - job_name: ingestion
     static_configs:

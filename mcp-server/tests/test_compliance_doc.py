@@ -29,9 +29,8 @@ def _full_ctx(**overrides):
                 "PII scanning at ingestion",
             ],
             "models": {
-                "embedding": {"name": "nomic-embed-text", "provider_url": "http://ollama"},
+                "embedding": {"name": "nutsai-sauerkraut-colbert-115m", "provider_url": "http://int-ai"},
                 "llm":       {"name": "qwen2.5:3b",       "provider_url": "http://ollama"},
-                "reranker":  {"backend": "powerbrain", "model": "ms-marco", "enabled": True},
             },
             "opa": {
                 "active_policies": ["pb.access", "pb.privacy", "pb.oversight"],
@@ -103,9 +102,9 @@ class TestRenderDoc:
     def test_section_2_lists_all_models(self):
         ctx = _full_ctx()
         body = render_doc(ctx)
-        assert "nomic-embed-text" in body
+        assert "nutsai-sauerkraut-colbert-115m" in body
         assert "qwen2.5:3b" in body
-        assert "ms-marco" in body  # reranker model name (preferred over backend)
+        assert "| reranker |" not in body
 
     def test_section_2_lists_collections(self):
         ctx = _full_ctx()

@@ -23,7 +23,7 @@ Powerbrain is a self-hosted context delivery layer. It doesn't replace your AI a
 ```
 Agent → MCP → Powerbrain → Policy Check → Context Delivery
                               ↕
-                    Qdrant · PostgreSQL · OPA · Ollama/vLLM/TEI
+                    Qdrant · PostgreSQL · OPA · Embedding API · Ollama/vLLM
 ```
 
 ## Core Features
@@ -40,11 +40,11 @@ Art. 17 right to erasure: delete the vault mapping and pseudonyms become irrever
 
 ### 🎯 3-Stage Relevance Pipeline
 
-1. **Qdrant** returns 5x oversampled candidates (50 results for a top-10 query)
+1. **Qdrant** prefetches BM25 + MUVERA candidates and ranks them by exact ColBERT MaxSim, returning 5x oversampled results (50 for a top-10 query)
 2. **OPA** filters by classification + agent role (removes unauthorized results)
-3. **Cross-Encoder** reranks remaining results by query-document relevance (returns top-k)
+3. **Top-k** is returned, with optional metadata boosts (`rerank_options`)
 
-Graceful degradation: if the reranker is down, results fall back to Qdrant's vector ordering.
+There is no separate reranker model: ranking happens inside Qdrant. The embedding endpoint (`EMBEDDING_PROVIDER_URL`, `POST /v1/embeddings/multivector`) is a hard dependency for ingest and search.
 
 ### 📝 Context Summarization
 
@@ -75,7 +75,7 @@ Works with any MCP-compatible agent — Claude, Claude Code, OpenCode, or custom
 
 ### 🏠 Self-Hosted & GDPR-Native
 
-Everything runs on your infrastructure as Docker containers. No external API calls required for embeddings, search (Qdrant), policies (OPA), or summarization — all can run locally via Ollama, vLLM, or TEI. Optional TLS via Caddy reverse proxy profile.
+All Powerbrain services run on your infrastructure as Docker containers. Search (Qdrant), policies (OPA) and summarization run locally (summarization via Ollama or vLLM). Embeddings come from the multivector endpoint configured via `EMBEDDING_PROVIDER_URL`, which receives pseudonymized chunk text and search queries — where it is hosted decides whether that data leaves your infrastructure. Optional TLS via Caddy reverse proxy profile.
 
 ### 🔀 AI Provider Proxy
 
@@ -114,7 +114,7 @@ Agent / Skill
 │  ├─ OPA Policy Check (every request)            │
 │  ├─ Circuit Breaker + Approval Queue (Art. 14)  │
 │  ├─ Qdrant Vector Search (oversampled)          │
-│  ├─ Cross-Encoder Reranking (top-k)             │
+│  ├─ ColBERT MaxSim ranking (top-k)              │
 │  ├─ Context Summarization (OPA-controlled)      │
 │  ├─ Sealed Vault (PII pseudonymization)         │
 │  ├─ Knowledge Graph (Apache AGE/Cypher)         │
@@ -122,9 +122,9 @@ Agent / Skill
 └─────────────────────────────────────────────────┘
     │           │           │           │
     ▼           ▼           ▼           ▼
- Qdrant    PostgreSQL     OPA       Ollama/vLLM/TEI
- (vectors)  (data+graph   (policies) (embeddings
-             +vault+audit)            +summarization)
+ Qdrant    PostgreSQL     OPA       Embedding API + Ollama/vLLM
+ (vectors)  (data+graph   (policies) (multivector)   (summarization)
+             +vault+audit)
                 │
                 ▼
          ┌──────────────┐

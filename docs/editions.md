@@ -34,7 +34,7 @@ running only the base profiles is community.
 
 | Capability | Community (MCP only) | Enterprise (+ pb-proxy) |
 |---|---|---|
-| Vector search + reranking (`search_knowledge`) | ✅ | ✅ |
+| Hybrid vector search, ColBERT MaxSim ranking (`search_knowledge`) | ✅ | ✅ |
 | Knowledge graph (`graph_query`, `graph_mutate`) | ✅ | ✅ |
 | Ingestion pipeline (PII scan, quality gate, vault) | ✅ | ✅ |
 | OPA policy enforcement on every request | ✅ | ✅ |
@@ -183,7 +183,7 @@ role-based filtering.
 ### Community (default)
 
 ```
-docker compose --profile local-llm --profile local-reranker up -d
+docker compose --profile local-llm up -d
 ```
 
 No `pb-proxy` container. Agents call `http://localhost:8080/mcp`
@@ -192,7 +192,7 @@ directly with `Authorization: Bearer pb_…`.
 ### Enterprise
 
 ```
-docker compose --profile local-llm --profile local-reranker --profile proxy up -d
+docker compose --profile local-llm --profile proxy up -d
 ```
 
 Clients now use `http://localhost:8090/v1/chat/completions`. The proxy

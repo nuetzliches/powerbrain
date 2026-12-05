@@ -46,7 +46,7 @@ Wait until the banner appears before opening the browser.
 4. Try `Kundenliste` — same effect: analyst sees confidential customer records, viewer sees none.
 5. Try `Onboarding-Checkliste` — both roles see it because it is `public`.
 
-**Talking point:** "We did not write any filter code. The role sits inside the API key, OPA evaluates `pb.access.allow`, and only allowed hits reach the reranker. Swapping the key is the only change between left and right."
+**Talking point:** "We did not write any filter code. The role sits inside the API key, OPA evaluates `pb.access.allow`, and only allowed hits reach the final top-k. Swapping the key is the only change between left and right."
 
 ### Tab B — We never stored the secret (6 min)
 
@@ -138,7 +138,7 @@ work down this list from cheapest to most effective:
 | Warm up the model before the demo | `docker exec pb-ollama ollama run qwen2.5:3b ""` | Avoids the 3–6 s cold-start penalty on the first question. |
 | Reduce Ollama context window | `OLLAMA_NUM_CTX=1024` in `.env` (defaults to 2048) | Smaller prompt memory → faster decode on CPU. |
 | Switch to a hosted model | Tab D → *Advanced proxy settings* → Model text input, e.g. `anthropic/claude-haiku-4-5` or `gpt-4o-mini` | 2–5 s total round-trip, dramatically better tool-calling. Requires the provider key config in `pb-proxy/litellm_config.yaml` (`provider_keys` section). Leaves the host — mention this explicitly on compliance-sensitive demos. |
-| Use the GPU profile | `docker compose --profile gpu up -d` (vLLM + HF TEI) | 5–10× faster than CPU Ollama when an NVIDIA GPU is present. The stack auto-picks this up via `LLM_PROVIDER_URL` / `EMBEDDING_PROVIDER_URL`. |
+| Use the GPU profile | `docker compose --profile gpu up -d` (vLLM) | 5–10× faster than CPU Ollama when an NVIDIA GPU is present. The stack auto-picks this up via `LLM_PROVIDER_URL`. |
 | Run Ollama natively on the host | Stop the `pb-ollama` container, run Ollama on the host OS, point `OLLAMA_URL`/`LLM_PROVIDER_URL` at `http://host.docker.internal:11434` | Apple Silicon (Metal) or native CUDA without the container overhead. Good path for the demo laptop. |
 | Upgrade to `qwen2.5:7b-instruct` | Pull via `ollama pull`, then set `model:` in `pb-proxy/litellm_config.yaml` → `qwen-local` entry | Noticeably better tool-call compliance than the 3B. Only worth it with a GPU or M-series Mac. |
 
@@ -174,7 +174,7 @@ proxy gave up — the fallback arrived too late to be useful.
 With this ordering the flow is:
 ```
 t=0    s  Proxy → MCP search_knowledge
-t=0.5  s  MCP: OPA + Qdrant + reranker done
+t=0.5  s  MCP: OPA + Qdrant (ColBERT MaxSim) done
 t=0.5  s  MCP: summarize_required=true → call qwen
 t=15.5 s  MCP: summary timeout → return raw chunks + summary_policy=enforced (null)
 t=16   s  Proxy: receives response well below 60 s
@@ -197,7 +197,7 @@ a second endpoint removes the contention entirely.
 | **Sidecar split** | qwen2.5:3b | qwen2.5:1.5b on `ollama-summary` |
 | **Hosted agent** | claude-haiku-4-5 / gpt-4o-mini | qwen2.5:3b local |
 | **Fully hosted** | claude-haiku-4-5 | gpt-4o-mini |
-| **GPU box** | vLLM qwen 14b | TEI / small distilled model |
+| **GPU box** | vLLM qwen 14b | vLLM / small distilled model |
 
 The sidecar split lights up with two compose profiles:
 

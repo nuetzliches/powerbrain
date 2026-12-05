@@ -72,6 +72,7 @@ Apache License 2.0 added.
 
 ### ✅ B-03: Reranker Provider Integration Test (2026-03-27)
 `mcp-server/tests/test_reranker_integration.py` — 7 tests for provider switching (powerbrain/tei/cohere), graceful fallback on timeout/connection error/500.
+**Obsolete:** the reranker and these tests were removed with the switch to multivector-only retrieval (ColBERT MaxSim in Qdrant).
 
 ### ✅ B-40: Tamper-Resistant Audit Logs — Art. 12 (2026-04-08)
 SHA-256 hash chain on `agent_access_log` via BEFORE INSERT trigger (`014_audit_hashchain.sql`). Advisory-lock serialization, `pb_verify_audit_chain()`, checkpoint-and-prune for GDPR retention, `pb_verify_audit_chain_tail()` for lightweight health checks. MCP tools `verify_audit_integrity` + `export_audit_log` (admin-only). Backfill for existing rows.
@@ -89,7 +90,7 @@ Quality score (0.0–1.0) from 5 weighted factors in `ingestion/quality.py`. Dup
 `docs/risk-management.md` with concrete risk register (7+ risks). Content-negotiated `/health`: plain "ok" default, structured risk-indicator JSON via `Accept: application/json`.
 
 ### ✅ B-45: Accuracy Monitoring + Drift Detection — Art. 15 (2026-04-08)
-Windowed feedback metrics view `v_feedback_windowed` (1h/24h/7d). Embedding drift via `shared/drift_check.py` (cosine centroid distance, per-collection thresholds). pb-worker job refreshes metrics every 5 min. Reference set in `embedding_reference_set` table. Prometheus alerts `QualityDrift`, `HighEmptyResultRate`, `RerankerScoreDrift`. Migration `017_accuracy_monitoring.sql`.
+Windowed feedback metrics view `v_feedback_windowed` (1h/24h/7d). Embedding drift via `shared/drift_check.py` (cosine centroid distance, per-collection thresholds). pb-worker job refreshes metrics every 5 min. Reference set in `embedding_reference_set` table. Prometheus alerts `QualityDrift`, `HighEmptyResultRate`, `RankScoreDrift` (formerly `RerankerScoreDrift`). Migration `017_accuracy_monitoring.sql`.
 
 ### ✅ B-46: Technical Documentation Generator — Art. 11 / Annex IV (2026-04-08)
 `mcp-server/compliance_doc.py` generates Annex-IV-compliant Markdown. MCP tool `generate_compliance_doc` (admin-only, `output_mode: inline | file`).

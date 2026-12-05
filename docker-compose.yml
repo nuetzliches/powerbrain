@@ -22,7 +22,6 @@ volumes:
   caddy_data:
   caddy_config:
   vllm_models:
-  tei_models:
 
 secrets:
   pg_password:
@@ -168,10 +167,11 @@ services:
       - pb-net
     restart: unless-stopped
 
-  # ── Ollama (embeddings + LLM, local) ──────────────────────
+  # ── Ollama (LLM, local) ───────────────────────────────────
   # Only needed when no external provider is configured.
   # Enable: docker compose --profile local-llm up
-  # External providers: set EMBEDDING_PROVIDER_URL + LLM_PROVIDER_URL in .env.
+  # Used for summarization / L0-L1 layers (LLM_PROVIDER_URL). Embeddings come
+  # from the multivector endpoint (EMBEDDING_PROVIDER_URL), not from Ollama.
   ollama:
     profiles: ["local-llm"]
     image: ollama/ollama:latest
@@ -224,34 +224,6 @@ services:
       retries: 3
       start_period: 30s
 
-  # ── Reranker (Built-in Cross-Encoder) ──────────────────────
-  # Only needed when RERANKER_BACKEND=powerbrain (default).
-  # Start explicitly: docker compose --profile local-reranker up
-  reranker:
-    profiles: ["local-reranker"]
-    build:
-      context: .
-      dockerfile: reranker/Dockerfile
-    container_name: pb-reranker
-    ports:
-      - "8082:8082"
-    environment:
-      RERANKER_MODEL: ${RERANKER_MODEL:-cross-encoder/ms-marco-MiniLM-L-6-v2}
-      RERANKER_MAX_BATCH: "128"
-      RERANKER_DEFAULT_TOP_N: "10"
-      OTEL_ENABLED:    ${OTEL_ENABLED:-true}
-      OTLP_ENDPOINT:   http://tempo:4317
-      TELEMETRY_IN_RESPONSE: ${TELEMETRY_IN_RESPONSE:-true}
-    networks:
-      - pb-net
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-
   # ── MCP server (agent interface) ──────────────────────────
   mcp-server:
     build:
@@ -276,9 +248,12 @@ services:
       OPA_URL:         http://opa:8181
       OLLAMA_URL:      http://ollama:11434
       INGESTION_AUTH_TOKEN_FILE: /run/secrets/ingestion_auth_token
-      EMBEDDING_PROVIDER_URL: ${EMBEDDING_PROVIDER_URL:-http://ollama:11434}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+      # Multivector embedding endpoint (POST /v1/embeddings/multivector,
+      # profile sauerkraut-128-v1). Required: there is no local fallback.
+      EMBEDDING_PROVIDER_URL: ${EMBEDDING_PROVIDER_URL:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      MULTIVECTOR_CANDIDATES: ${MULTIVECTOR_CANDIDATES:-200}
+      MULTIVECTOR_QUERY_CACHE_SIZE: ${MULTIVECTOR_QUERY_CACHE_SIZE:-256}
       LLM_PROVIDER_URL: ${LLM_PROVIDER_URL:-http://ollama:11434}
       LLM_MODEL:       ${LLM_MODEL:-qwen2.5:3b}
       LLM_API_KEY:     ${LLM_API_KEY:-}
@@ -291,11 +266,6 @@ services:
       FORGEJO_URL:     ${FORGEJO_URL:-http://forgejo.local:3000}
       FORGEJO_TOKEN_FILE: /run/secrets/forgejo_token
       VAULT_HMAC_SECRET_FILE: /run/secrets/vault_hmac_secret
-      RERANKER_URL:     ${RERANKER_URL:-http://reranker:8082}
-      RERANKER_ENABLED: ${RERANKER_ENABLED:-true}
-      RERANKER_BACKEND: ${RERANKER_BACKEND:-powerbrain}
-      RERANKER_API_KEY: ${RERANKER_API_KEY:-}
-      RERANKER_MODEL:   ${RERANKER_MODEL:-}
       AUTH_REQUIRED:   ${AUTH_REQUIRED:-true}
       MCP_HOST:        0.0.0.0
       MCP_PORT:        "8080"
@@ -306,7 +276,6 @@ services:
       TELEMETRY_IN_RESPONSE: ${TELEMETRY_IN_RESPONSE:-true}
       SUMMARIZATION_ENABLED: ${SUMMARIZATION_ENABLED:-true}
       SUMMARIZATION_TIMEOUT: ${SUMMARIZATION_TIMEOUT:-15}
-      EMBEDDING_CACHE_SIZE: ${EMBEDDING_CACHE_SIZE:-2048}
       EMBEDDING_CACHE_TTL: ${EMBEDDING_CACHE_TTL:-3600}
       EMBEDDING_CACHE_ENABLED: ${EMBEDDING_CACHE_ENABLED:-true}
       OPA_CACHE_TTL: ${OPA_CACHE_TTL:-60}
@@ -360,19 +329,17 @@ services:
       OPA_URL:       http://opa:8181
       OLLAMA_URL:    http://ollama:11434
       INGESTION_AUTH_TOKEN_FILE: /run/secrets/ingestion_auth_token
-      EMBEDDING_PROVIDER_URL: ${EMBEDDING_PROVIDER_URL:-http://ollama:11434}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+      EMBEDDING_PROVIDER_URL: ${EMBEDDING_PROVIDER_URL:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      # Legacy dense collections are re-embedded on startup (writes get 503
+      # meanwhile); pre-build with scripts/reindex_multivector.py to avoid it.
+      MULTIVECTOR_MIGRATION_ON_STARTUP: ${MULTIVECTOR_MIGRATION_ON_STARTUP:-true}
       FORGEJO_URL:   ${FORGEJO_URL:-http://forgejo.local:3000}
       FORGEJO_TOKEN_FILE: /run/secrets/forgejo_token
       GITHUB_PAT_FILE: /run/secrets/github_pat
-      RERANKER_URL:  ${RERANKER_URL:-http://reranker:8082}
       LLM_PROVIDER_URL: ${LLM_PROVIDER_URL:-http://ollama:11434}
       LLM_MODEL: ${LLM_MODEL:-qwen2.5:3b}
       LAYER_GENERATION_ENABLED: "${LAYER_GENERATION_ENABLED:-true}"
-      EMBEDDING_CACHE_SIZE: ${EMBEDDING_CACHE_SIZE:-2048}
-      EMBEDDING_CACHE_TTL: ${EMBEDDING_CACHE_TTL:-3600}
-      EMBEDDING_CACHE_ENABLED: ${EMBEDDING_CACHE_ENABLED:-true}
       PG_POOL_MIN: ${PG_POOL_MIN:-2}
       PG_POOL_MAX: ${PG_POOL_MAX:-10}
       OTEL_ENABLED:    ${OTEL_ENABLED:-true}
@@ -501,11 +468,8 @@ services:
     environment:
       INGESTION_URL:   http://ingestion:8081
       INGESTION_AUTH_TOKEN_FILE: /run/secrets/ingestion_auth_token
-      OLLAMA_URL:      http://ollama:11434
-      EMBEDDING_PROVIDER_URL: ${EMBEDDING_PROVIDER_URL:-http://ollama:11434}
       QDRANT_URL:      http://qdrant:6333
       MCP_URL:         http://mcp-server:8080
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
       MAX_WAIT_SECONDS: "180"
       # Demo profile toggles: set to 1 to include PII fixtures / run graph seed.
       SEED_INCLUDE_PII:   ${SEED_INCLUDE_PII:-0}
@@ -651,31 +615,6 @@ services:
       - "bfloat16"
       - "--max-model-len"
       - "4096"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    networks:
-      - pb-net
-    restart: unless-stopped
-
-  # ── HF Text Embeddings Inference (optional) ───────────────
-  tei:
-    image: ghcr.io/huggingface/text-embeddings-inference:latest
-    container_name: pb-tei
-    profiles: ["gpu"]
-    ports:
-      - "8010:80"
-    volumes:
-      - tei_models:/data
-    command:
-      - "--model-id"
-      - "${TEI_MODEL:-nomic-ai/nomic-embed-text-v1}"
-      - "--port"
-      - "80"
     deploy:
       resources:
         reservations:

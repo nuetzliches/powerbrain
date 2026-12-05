@@ -22,8 +22,7 @@ Design contract:
   * Deterministic confidence threshold (``min_confidence_keep``)
     governs the cut — below that, the candidate is dropped.
 
-Back-ends are pluggable via the factory pattern copied from
-``rerank_provider.py``. Today ``noop`` (default) and ``llm``
+Back-ends are pluggable via a small factory. Today ``noop`` (default) and ``llm``
 (OpenAI-compatible chat) are supported. A future ``custom_model``
 backend can be dropped in without touching the ingestion wiring —
 see ``docs/pii-custom-model.md`` for the long-term roadmap.

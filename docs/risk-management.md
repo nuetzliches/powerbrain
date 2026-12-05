@@ -23,7 +23,7 @@ This register identifies the concrete, code-level risks of running Powerbrain an
 - **Impact:** Medium — depends on the Deployer's use case
 - **Mitigation (implemented):**
   - OPA-controlled summarization policy (`pb.summarization`): viewer role denied, confidential requires summary-only, restricted limited to `brief` detail
-  - Retrieval pipeline (Qdrant → OPA filter → cross-encoder rerank) returns ranked, classification-filtered evidence — summaries are grounded in the filtered set
+  - Retrieval pipeline (Qdrant BM25 + MUVERA candidates → exact ColBERT MaxSim ranking → OPA filter) returns ranked, classification-filtered evidence — summaries are grounded in the filtered set
   - Feedback loop (`search_feedback` table, `get_eval_stats` tool) surfaces low-quality queries; B-45 adds accuracy drift alerts
   - Graceful degradation keeps raw chunks available when summarization fails so Deployers can always inspect the source evidence
 - **Residual risk (Deployer):** Instruct users that summaries are generated; require human review for consequential decisions; track the Deployer's own LLM quality metrics alongside Powerbrain's.
@@ -55,14 +55,14 @@ This register identifies the concrete, code-level risks of running Powerbrain an
 - **Residual risk (Deployer):** Superuser access to the database is unchecked by design — Deployer must protect superuser credentials (e.g., via Docker Secrets, vault) and monitor OS-level access; off-box WORM storage of exported audit logs is recommended for regulated contexts.
 
 ### R-04 Embedding model drift / silent retrieval degradation
-- **Description:** The embedding or reranker model changes (version bump, fine-tune) and retrieval quality silently degrades. Users keep seeing results, but relevance drops — no visible failure.
+- **Description:** The embedding model changes (version bump, fine-tune) and retrieval quality silently degrades. Users keep seeing results, but relevance drops — no visible failure.
 - **Likelihood:** Medium
 - **Impact:** Medium
 - **Mitigation (implemented):**
-  - LLM provider abstraction (`shared/llm_provider.py`) pins model names explicitly via env vars (`EMBEDDING_MODEL`, `LLM_MODEL`)
+  - LLM provider abstraction (`shared/llm_provider.py`) pins the LLM model name explicitly via env var (`LLM_MODEL`); the multivector embedding model and profile are fixed in code (`shared/multivector.py`: `nutsai-sauerkraut-colbert-115m`, profile `sauerkraut-128-v1`)
   - Transparency endpoint (B-41) exposes active model versions as part of the system report
   - Feedback loop and accuracy metrics (B-45, planned) compare rolling windows against a deployment-snapshot reference set and fire alerts on collection-specific drift thresholds
-  - Reranker provider abstraction allows Deployers to swap backends without code changes
+  - ~~Reranker provider abstraction~~ — obsolete: the reranker was removed; ranking is ColBERT MaxSim inside Qdrant
 - **Residual risk (Deployer):** Deployer owns the model upgrade schedule and must re-baseline the reference set after any intentional model change.
 
 ### R-05 OPA policy engine outage
@@ -100,13 +100,13 @@ This register identifies the concrete, code-level risks of running Powerbrain an
 - **Residual risk (Deployer):** Deployer is responsible for content curation at ingestion time and for system prompts that defend against injection in their own LLM layer.
 
 ### R-08 Denial of service through expensive queries
-- **Description:** A single agent or a misbehaving client issues retrieval storms that saturate Qdrant, the reranker, or the embedding provider, denying service to legitimate users.
+- **Description:** A single agent or a misbehaving client issues retrieval storms that saturate Qdrant or the embedding provider, denying service to legitimate users.
 - **Likelihood:** Medium
 - **Impact:** Medium
 - **Mitigation (implemented):**
   - Per-agent TokenBucket rate limiter (`mcp-server/server.py:201`) with per-role caps (`RATE_LIMITS_BY_ROLE`)
-  - Embedding cache (`shared/embedding_cache.py`) absorbs duplicate queries
-  - Graceful degradation to Qdrant ordering when reranker is overloaded
+  - Query encoding cache (`shared/embedding_cache.py`, `MULTIVECTOR_QUERY_CACHE_SIZE`) absorbs duplicate queries
+  - ~~Graceful degradation to Qdrant ordering when reranker is overloaded~~ — obsolete: no reranker; the embedding endpoint is a hard dependency for search
   - Metrics (`/metrics/json`, Prometheus) expose per-tool latency and error rates
 - **Residual risk (Deployer):** Network-level rate limiting and quota enforcement at the API gateway remain the Deployer's responsibility.
 
@@ -118,7 +118,7 @@ The enhanced `/health` endpoint (B-44, content-negotiated via `Accept: applicati
 |-----------------------------|--------------------|--------------------------------------------------|
 | `opa_reachable`             | R-05               | critical if false                                |
 | `pii_scanner_status`        | R-02, R-07         | high if disabled                                 |
-| `reranker_available`        | R-04               | medium if false (graceful degradation active)    |
+| ~~`reranker_available`~~    | R-04               | removed together with the reranker               |
 | `audit_chain_integrity`     | R-03               | critical if invalid                              |
 | `circuit_breaker_active`    | R-07               | info (operator-initiated)                        |
 | `feedback_score`            | R-01, R-04         | warning if < 2.5                                 |

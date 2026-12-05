@@ -149,7 +149,8 @@ class TestBuildTransparencyPayload:
         assert "report_version" in payload and len(payload["report_version"]) == 16
         assert "system_purpose" in payload
         assert isinstance(payload["deployment_constraints"], list)
-        assert payload["models"]["embedding"]["name"] == server.EMBEDDING_MODEL
+        assert payload["models"]["embedding"]["name"] == server.multivector_provider.model
+        assert "reranker" not in payload["models"]
         # mcp-server's only LLM consumer is summarization; the field is
         # kept under "llm" for back-compat (compliance_doc reads it).
         assert payload["models"]["llm"]["name"] == server.SUMMARIZATION_MODEL

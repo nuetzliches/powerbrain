@@ -83,7 +83,8 @@ for the original data.
 | Anthropic API with DPA + SCCs + TIA + commercial-plan no-training default | Legally arguable, residual risk from CLOUD Act |
 | Powerbrain Community (direct-to-MCP) — chat against Anthropic, retrieval via Powerbrain | **Tool calls protected, chat content not** — apply the same DPA/SCC/TIA tests to the chat channel separately |
 | Powerbrain Enterprise (pb-proxy) → Anthropic commercial API with DPA | Wire pseudonymised by Powerbrain *before* Anthropic sees it, residual risk reduced — still TIA-dependent |
-| Powerbrain (any edition) → local LLM (Ollama / vLLM on-prem) | ✅ No transfer, no problem |
+| Powerbrain (any edition) → local LLM (Ollama / vLLM on-prem) | ✅ No transfer for summarization/generation |
+| Powerbrain (any edition) → multivector embedding endpoint (`EMBEDDING_PROVIDER_URL`) | Receives pseudonymized chunk text at ingestion and search queries at retrieval — assess like any processor: on-prem/own infrastructure means no transfer; an external host needs a DPA (and SCCs/TIA outside the EU/EEA) |
 
 → The split into Powerbrain-protected and unprotected channels is
 detailed in [Edition boundary](editions.md#edition-boundary-what-runs-through-powerbrain--and-what-doesnt).
@@ -92,8 +93,10 @@ detailed in [Edition boundary](editions.md#edition-boundary-what-runs-through-po
 
 ## Relevance for the Development Workflow
 
-This project deliberately uses **Ollama locally** — the architectural decision
-"embeddings local" structurally rules out external data transmission.
+This project uses **Ollama locally** for the LLM (summarization, L0/L1 layers).
+Embeddings are no longer produced locally: the multivector endpoint configured via
+`EMBEDDING_PROVIDER_URL` receives pseudonymized chunk text and search queries, so
+where that endpoint runs determines whether data leaves the infrastructure.
 
 Consequently, this also applies to the development workflow:
 **No real data in prompts to external AI assistants** (code assistants,

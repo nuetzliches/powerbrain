@@ -32,14 +32,6 @@ updates:
     labels: ["dependencies"]
     open-pull-requests-limit: 5
 
-  - package-ecosystem: "pip"
-    directory: "/reranker"
-    target-branch: "development"
-    schedule:
-      interval: "weekly"
-    labels: ["dependencies"]
-    open-pull-requests-limit: 5
-
   # Requirements are pinned exactly (see CLAUDE.md "Dependency Pinning"), so a
   # directory that Dependabot does not watch never receives security patches.
   # The three entries below close that gap.
@@ -90,13 +82,6 @@ updates:
 
   - package-ecosystem: "docker"
     directory: "/worker"
-    target-branch: "development"
-    schedule:
-      interval: "weekly"
-    labels: ["dependencies"]
-
-  - package-ecosystem: "docker"
-    directory: "/reranker"
     target-branch: "development"
     schedule:
       interval: "weekly"

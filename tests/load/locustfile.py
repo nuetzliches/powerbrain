@@ -4,7 +4,7 @@ Load test for Powerbrain MCP server search pipeline.
 Usage:
     locust -f tests/load/locustfile.py --host=http://localhost:8080
 
-Requires a running stack: docker compose --profile local-llm --profile local-reranker up -d
+Requires a running stack: docker compose --profile local-llm up -d
 
 Web UI: http://localhost:8089
 """

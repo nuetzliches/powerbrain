@@ -29,8 +29,6 @@ MCP_URL = os.getenv("MCP_URL", "http://localhost:8080/mcp")
 INGESTION_URL = os.getenv("INGESTION_URL", "http://localhost:8081")
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 OPA_URL = os.getenv("OPA_URL", "http://localhost:8181")
-RERANKER_URL = os.getenv("RERANKER_URL", "http://localhost:8082")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 _pg_password = os.getenv("PG_PASSWORD", "changeme_in_production")
 POSTGRES_URL = os.getenv(
     "POSTGRES_URL",
@@ -42,12 +40,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]  # tests/integration/e2e -> p
 HEALTH_ENDPOINTS = {
     "qdrant": f"{QDRANT_URL}/healthz",
     "opa": f"{OPA_URL}/health",
-    "reranker": f"{RERANKER_URL}/health",
-    "ollama": f"{OLLAMA_URL}/api/tags",
     "ingestion": f"{INGESTION_URL}/health",
 }
-
-QDRANT_COLLECTIONS = ["pb_general", "pb_code", "pb_rules"]
 
 HEADERS_BASE = {
     "Content-Type": "application/json",
@@ -169,50 +163,23 @@ def wait_for_services(docker_stack):
 # ── Qdrant Collections ──────────────────────────────────────
 
 @pytest.fixture(scope="session")
-def setup_qdrant_collections(wait_for_services):
-    """Create Qdrant collections if they don't exist."""
-    for col in QDRANT_COLLECTIONS:
+def multivector_collections(wait_for_services):
+    """The ingestion service creates the multivector collections on startup
+    (ingest calls get 503 until then). Needs EMBEDDING_PROVIDER_URL in .env."""
+    deadline = time.monotonic() + 120
+    state: dict = {}
+    while time.monotonic() < deadline:
         try:
-            resp = httpx.get(f"{QDRANT_URL}/collections/{col}", timeout=5)
-            if resp.status_code == 200:
-                continue
-        except httpx.HTTPError:
-            pass
-
-        resp = httpx.put(
-            f"{QDRANT_URL}/collections/{col}",
-            json={"vectors": {"size": 768, "distance": "Cosine"}},
-            timeout=10,
-        )
-        if resp.status_code not in (200, 201):
-            pytest.fail(f"Failed to create Qdrant collection '{col}': {resp.text}")
-
-
-# ── Ollama Model ─────────────────────────────────────────────
-
-@pytest.fixture(scope="session")
-def ensure_embedding_model(wait_for_services):
-    """Ensure nomic-embed-text model is available in Ollama."""
-    model = "nomic-embed-text"
-    try:
-        resp = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=10)
-        if resp.status_code == 200:
-            models = [m["name"] for m in resp.json().get("models", [])]
-            # Model names may include tag (e.g. "nomic-embed-text:latest")
-            if any(model in m for m in models):
-                return  # already available
-    except httpx.HTTPError:
-        pass
-
-    # Pull the model via docker exec
-    result = subprocess.run(
-        ["docker", "exec", "pb-ollama", "ollama", "pull", model],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if result.returncode != 0:
-        pytest.fail(f"Failed to pull Ollama model '{model}': {result.stderr}")
+            state = httpx.get(f"{INGESTION_URL}/health", timeout=5).json().get(
+                "multivector_migration", {})
+        except (httpx.HTTPError, ValueError):
+            state = {}
+        if state.get("status") == "done":
+            return
+        if state.get("status") == "failed":
+            break
+        time.sleep(2)
+    pytest.fail(f"multivector collections not ready: {state}")
 
 
 # ── API Keys ─────────────────────────────────────────────────
@@ -300,7 +267,7 @@ TEST_DOCUMENTS = [
 
 
 @pytest.fixture(scope="session")
-def seeded_data(api_key, setup_qdrant_collections, ensure_embedding_model):
+def seeded_data(api_key, multivector_collections):
     """Ingest test documents via MCP ingest_data tool. Returns document metadata."""
     results = {}
     for doc in TEST_DOCUMENTS:

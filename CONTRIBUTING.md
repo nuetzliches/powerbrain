@@ -17,18 +17,9 @@ git clone https://github.com/nuetzliches/powerbrain.git
 cd powerbrain
 cp .env.example .env
 
-# Start all services
+# Set EMBEDDING_PROVIDER_URL + EMBEDDING_API_KEY in .env (multivector endpoint),
+# then start all services. The ingestion service creates the Qdrant collections.
 docker compose up -d
-
-# Pull embedding model
-docker exec pb-ollama ollama pull nomic-embed-text
-
-# Create Qdrant collections
-for col in pb_general pb_code pb_rules; do
-  curl -s -X PUT "http://localhost:6333/collections/$col" \
-    -H 'Content-Type: application/json' \
-    -d '{"vectors":{"size":768,"distance":"Cosine"}}'
-done
 ```
 
 ### Running Tests
@@ -41,7 +32,7 @@ docker run --rm -v "$(pwd):/app" -w /app python:3.12-slim bash -c "
     -r ingestion/requirements.txt \
     -r pb-proxy/requirements.txt \
     fastapi uvicorn pydantic prometheus-client pyyaml python-dotenv &&
-  PYTHONPATH=.:mcp-server:ingestion:reranker:pb-proxy \
+  PYTHONPATH=.:mcp-server:ingestion:pb-proxy \
   python -m pytest -m 'not integration' --tb=short -q
 "
 
@@ -73,7 +64,7 @@ All PRs require passing CI checks (unit tests, OPA policy tests, Docker build) b
 - **Pydantic models** for request/response schemas
 - **OPA policies** in `opa-policies/pb/` with data-driven configuration via `data.json`
 - **Environment variables** for all configuration (no hardcoded values)
-- **Graceful degradation** — every service must work when optional dependencies (reranker, Ollama) are unavailable
+- **Graceful degradation** — every service must work when optional dependencies (summarization LLM, Ollama) are unavailable
 - **`pb` prefix** for all project-specific identifiers (containers, metrics, OPA packages, collections)
 - **`# nosec` carries a test ID and a reason** — a bandit finding is either fixed
   or annotated `# nosec Bxxx` with a comment above it saying why it is not a

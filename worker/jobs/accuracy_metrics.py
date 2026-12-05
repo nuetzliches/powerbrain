@@ -138,7 +138,9 @@ async def _sample_collection_vectors(ctx, collection: str, n: int) -> list[list[
     just for sampling. Falls back to an empty list on any error.
     """
     url = f"{ctx.qdrant_url}/collections/{collection}/points/scroll"
-    body = {"limit": n, "with_payload": False, "with_vector": True}
+    # Drift is measured on the single MUVERA vector; fetching the ColBERT
+    # token matrices would be large and is not comparable.
+    body = {"limit": n, "with_payload": False, "with_vector": ["muvera"]}
     try:
         resp = await ctx.http_client.post(url, json=body)
         resp.raise_for_status()
@@ -155,7 +157,7 @@ async def _sample_collection_vectors(ctx, collection: str, n: int) -> list[list[
             # Multi-named vectors — pick the first one deterministically
             if not v:
                 continue
-            v = v[sorted(v.keys())[0]]
+            v = v["muvera"] if "muvera" in v else v[sorted(v.keys())[0]]
         if isinstance(v, list) and v:
             vectors.append([float(x) for x in v])
     # Note: this is first-N sampling along Qdrant's storage order, NOT
@@ -186,7 +188,11 @@ async def _ensure_reference_baseline(ctx, collection: str, sample_size: int) -> 
             "centroid":      list(row["centroid"]),
         }
 
-    # First run — seed
+    return await _seed_reference_baseline(ctx, collection, sample_size)
+
+
+async def _seed_reference_baseline(ctx, collection: str, sample_size: int) -> dict | None:
+    """Store a new deployment-snapshot baseline from the current vectors."""
     vectors = await _sample_collection_vectors(ctx, collection, sample_size)
     if not vectors:
         log.info(f"no vectors found for {collection}, skipping baseline seed")
@@ -240,6 +246,17 @@ async def run(ctx) -> dict[str, Any]:
             )
             skipped_collections.append(collection)
             continue
+
+        if len(fresh[0]) != len(baseline["centroid"]):
+            # Embedding model/layout changed (e.g. the multivector cutover):
+            # the old centroid is not comparable, start a new baseline.
+            log.warning("embedding dim of %s changed (%d -> %d), re-seeding baseline",
+                        collection, len(baseline["centroid"]), len(fresh[0]))
+            baseline = await _seed_reference_baseline(
+                ctx, collection, cfg["reference_sample_size"])
+            if baseline is None:
+                skipped_collections.append(collection)
+                continue
 
         result = compute_drift(
             collection, fresh, baseline["centroid"],

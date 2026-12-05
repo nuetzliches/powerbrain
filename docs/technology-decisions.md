@@ -29,7 +29,7 @@ Image/Diagram
     ↓
 VLM (llava)          → generates text description: "Architecture diagram with 3 services..."
     ↓
-Embedding (nomic-embed-text)  → Vector [0.12, -0.34, ...]
+Embedding (multivector)       → ColBERT token vectors + MUVERA (+ BM25)
     ↓
 Qdrant
 ```
@@ -151,7 +151,7 @@ The **OpenTelemetry Collector** is the standardized routing layer between
 services and observability backends:
 
 ```
-Services (MCP, Reranker, Ingestion)
+Services (MCP, Ingestion)
     │ OTLP (gRPC :4317)
     ▼
 ┌─────────────────────────────┐
@@ -291,7 +291,7 @@ External source (PDF, Git, XLSX, API, ...)
     ↓
 [OPA Policy]               ← Classification + purpose check
     ↓
-[Embedding (Ollama)]
+[Embedding (multivector endpoint)]
     ↓
 [Qdrant]
 ```
@@ -417,6 +417,11 @@ no separate MCP tool call needed.
 ---
 
 ## T-5: vLLM as an alternative to Ollama
+
+> **Superseded for embeddings — see [T-7](#t-7-multivector-retrieval-replaces-dense-embeddings--cross-encoder-reranker).**
+> The embedding parts of this section (nomic-embed-text, TEI/infinity, `EMBEDDING_MODEL`, the `tei`
+> compose service, `embed()` in the provider sketch) are kept as history and no longer apply. The provider
+> abstraction now covers only the LLM (`CompletionProvider`); vLLM remains the GPU option for the LLM.
 
 ### Question
 
@@ -639,8 +644,8 @@ The opt-in path matches our existing `ContentExtractor` shape: a new
 `DOCUMENT_EXTRACTOR_BACKEND` env variable can route to either backend,
 and Docling can land alongside markitdown in
 `ingestion/content_extraction/` without touching the public
-`extract()` signature. This mirrors the `RERANKER_BACKEND` and
-`LLM_PROVIDER_URL` patterns that already exist.
+`extract()` signature. This mirrors the
+`LLM_PROVIDER_URL` pattern that already exists.
 
 ### When to revisit (triggers)
 
@@ -687,11 +692,52 @@ exists purely to support the next iteration of this ADR.
 
 ---
 
+## T-7: Multivector retrieval replaces dense embeddings + cross-encoder reranker
+
+**Status:** accepted. Supersedes nomic-embed-text (768d) as the embedding model, the cross-encoder
+reranker (`ms-marco-MiniLM-L-6-v2`, `RERANKER_BACKEND` abstraction incl. TEI/Cohere) and the embedding
+parts of T-5.
+
+### Decision
+
+Retrieval uses one mechanism (`shared/multivector.py`): `POST {EMBEDDING_PROVIDER_URL}/v1/embeddings/multivector`,
+model `nutsai-sauerkraut-colbert-115m`, profile `sauerkraut-128-v1` — 128-dim ColBERT token vectors
+(documents ≤512 tokens, queries fixed 32 tokens) plus a 10240-dim MUVERA vector. BM25 sparse vectors are
+computed client-side (fastembed `Qdrant/bm25`, German). Qdrant prefetches BM25 + MUVERA candidates
+(`MULTIVECTOR_CANDIDATES`, default 200) and ranks them by exact ColBERT MaxSim; the reranker service is removed.
+
+### Measurements
+
+NovaTech test corpus in this repo (26 German queries, same data):
+
+| Pipeline | Hit@1 | MRR | p50 latency |
+|---|---|---|---|
+| Dense (nomic-embed-text) | 0.923 | 0.962 | 0.26 s |
+| Dense + cross-encoder | 1.000 | 1.000 | 1.29 s |
+| Multivector | 0.962 | 0.981 | 0.16 s |
+
+The corpus is small; the single multivector miss is "Wo melde ich eine Datenpanne?". On the nutsAI
+GermanDPR benchmark, hybrid multivector reached nDCG@10 0.845 at p95 0.26 s versus 0.838 at 5.3 s for the
+previous 1024d embedding + cross-encoder setup.
+
+### Consequences
+
+- The embedding endpoint is a hard dependency for ingest and search; there is no local fallback (Ollama
+  cannot serve the multivector endpoint). Ollama/vLLM remain for the LLM only.
+- The endpoint receives pseudonymized chunk text and search queries — see
+  [gdpr-external-ai-services.md](gdpr-external-ai-services.md).
+- `rerank_score` is now the MaxSim score relative to the best hit of the same search (0..1); `rerank_options`
+  boosts keep their meaning (0.1 = 10 % of the best hit). `rerank_query` is accepted but ignored.
+- Existing dense collections are migrated by the ingestion service on startup (see
+  [deployment.md](deployment.md#upgrading-a-deployment-with-dense-768d-collections)).
+
+---
+
 ## Summary of recommendations
 
 | Topic           | Dev (CPU)                                | Prod (GPU)              | Effort                         |
 | --------------- | ---------------------------------------- | ----------------------- | ------------------------------ |
-| Embeddings      | Ollama                                   | HF TEI or infinity      | Small (provider abstraction)   |
+| Embeddings      | Multivector endpoint (`EMBEDDING_PROVIDER_URL`) | ← same          | — (see T-7)                    |
 | LLM/VLM         | Ollama                                   | vLLM                    | Medium (Docker profile)        |
 | VLM integration | Ollama `llava:7b`                        | vLLM with LLaVA/InternVL | Small                         |
 | Git server      | Adapter layer with provider abstraction  | ← same                  | Medium                         |
@@ -702,5 +748,5 @@ exists purely to support the next iteration of this ADR.
 The **provider abstraction (T-5)** and the **adapter layer (T-4)** are
 the two strategically most important extensions: T-5 decouples the inference
 backend choice from the code, T-4 decouples the data sources from the privacy core.
-Both enable the dev environment (CPU, Ollama) and prod (GPU, vLLM/TEI)
+Both enable the dev environment (CPU, Ollama) and prod (GPU, vLLM)
 to use the same codebase.

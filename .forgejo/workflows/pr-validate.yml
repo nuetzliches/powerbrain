@@ -23,18 +23,17 @@ jobs:
               -r pb-proxy/requirements.txt \
               -r worker/requirements.txt \
               fastapi uvicorn pydantic prometheus-client pyyaml python-dotenv &&
-            PYTHONPATH=.:mcp-server:ingestion:reranker:pb-proxy \
+            PYTHONPATH=.:mcp-server:ingestion:pb-proxy \
             python -m pytest \
               shared/tests \
               mcp-server/tests \
               ingestion/tests \
-              reranker/tests \
               pb-proxy/tests \
               worker/tests \
               -m 'not integration' \
               --tb=short -q \
               --cov=shared --cov=mcp-server --cov=ingestion \
-              --cov=reranker --cov=pb-proxy --cov=worker \
+              --cov=pb-proxy --cov=worker \
               --cov-report=term-missing:skip-covered
           "
 
@@ -65,9 +64,6 @@ jobs:
 
       - name: Build ingestion image
         run: docker build -f workspace/ingestion/Dockerfile -t pb-ingestion:pr-test workspace
-
-      - name: Build reranker image
-        run: docker build -f workspace/reranker/Dockerfile -t pb-reranker:pr-test workspace
 
       - name: Build pb-proxy image
         run: docker build -f workspace/pb-proxy/Dockerfile -t pb-proxy:pr-test workspace
