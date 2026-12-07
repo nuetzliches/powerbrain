@@ -9,7 +9,6 @@ LABELS=(
   "triage|fbca04|Needs review and prioritization"
   "comp:mcp-server|0075ca|MCP Server component"
   "comp:ingestion|0075ca|Ingestion pipeline component"
-  "comp:reranker|0075ca|Reranker service component"
   "comp:proxy|0075ca|AI Provider Proxy (pb-proxy)"
   "comp:worker|0075ca|Worker service (pb-worker)"
   "comp:opa-policies|0075ca|OPA/Rego policies"

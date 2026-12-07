@@ -117,7 +117,7 @@ def _render_section_2_elements(ctx: ComplianceDocContext) -> str:
         "| Component | Name | Provider URL |\n",
         "|---|---|---|\n",
     ]
-    for key in ("embedding", "llm", "reranker"):
+    for key in ("embedding", "llm"):
         m = models.get(key) or {}
         name = m.get("name") or m.get("model") or m.get("backend") or "—"
         url  = m.get("provider_url") or "—"

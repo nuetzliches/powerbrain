@@ -33,24 +33,6 @@ groups:
         annotations:
           summary: "MCP server is not sending metrics"
 
-      # ── Reranker ────────────────────────────────────────────
-
-      - alert: RerankerDown
-        expr: up{job="reranker"} == 0
-        for: 2m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Reranker unreachable"
-
-      - alert: HighRerankerFallbackRate
-        expr: rate(pb_mcp_rerank_fallback_total[5m]) > 0.1
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Reranker fallback rate elevated (>10% of requests)"
-
       # ── Retrieval quality ────────────────────────────────────
 
       - alert: LowSearchQuality
@@ -80,17 +62,6 @@ groups:
         annotations:
           summary: "PostgreSQL unreachable"
 
-      - alert: HighRerankerLatency
-        expr: >
-          histogram_quantile(0.95,
-            rate(pb_reranker_duration_seconds_bucket[5m])
-          ) > 1
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Reranker p95 latency above 1 second"
-
       # ── B-45: Accuracy Monitoring (EU AI Act Art. 15) ──────
 
       - alert: QualityDrift
@@ -111,13 +82,15 @@ groups:
           summary: "More than 50% of recent searches returned no results ({{ $labels.collection }})"
           description: "empty_result_rate: {{ $value | humanizePercentage }}"
 
-      - alert: RerankerScoreDrift
+      # rerank_score is the ColBERT MaxSim score relative to the best hit
+      # of the same search (0..1), so a low average means flat result lists.
+      - alert: RankScoreDrift
         expr: pb_accuracy_rerank_score{window="24h"} < 0.3
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: "Average reranker score below 0.3 for {{ $labels.collection }}"
+          summary: "Average relative rank score below 0.3 for {{ $labels.collection }}"
           description: "rerank_score 24h: {{ $value }}"
 
       - alert: EmbeddingDriftDetected

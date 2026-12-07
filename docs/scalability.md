@@ -2,6 +2,10 @@
 
 Architectural considerations for multi-agent scenarios with high parallel load.
 
+> **Note:** Retrieval is multivector-only (see [technology-decisions.md T-7](technology-decisions.md#t-7-multivector-retrieval-replaces-dense-embeddings--cross-encoder-reranker)):
+> embeddings come from one external endpoint (`EMBEDDING_PROVIDER_URL`), ranking is ColBERT MaxSim
+> inside Qdrant, and there is no reranker service. Ollama/vLLM serve only the LLM.
+
 ---
 
 ## Current Bottlenecks (As-Is Analysis)
@@ -14,7 +18,7 @@ Otherwise you just scale the problem.
 | Problem | Impact | Fix |
 |---------|--------|-----|
 | **50 serial OPA calls** per search request (P2-1) | 1–2.5s overhead from policy checks alone | OPA batch or Qdrant filter |
-| **Embedding sequential** (Ollama, one request after another) | With 10 parallel agents, all wait for each other | Embedding cache + batch API |
+| **Embedding sequential** (one request after another) | With 10 parallel agents, all wait for each other | Embedding cache + batch API |
 | **asyncpg pool too small** (min=2, max=10) | Connection exhaustion from ~5 parallel agents | Pool size + PgBouncer |
 | **MCP transport stdio** (P0-1) | No network access possible | HTTP transport (prerequisite for everything) |
 
@@ -23,9 +27,8 @@ Otherwise you just scale the problem.
 | Component | Bottleneck Type | Strategy |
 |-----------|----------------|----------|
 | MCP Server | CPU/IO-bound | Horizontal (stateless) |
-| Ollama (Embeddings) | GPU/CPU-bound, sequential | Batch API + cache + multiple instances |
-| vLLM / HF TEI | GPU-bound, internally batched | Multiple instances |
-| Reranker | CPU/GPU-bound | Horizontal (stateless) |
+| Multivector embedding endpoint | External, network/GPU-bound | Batch requests + query cache; endpoint scaled by its operator |
+| Ollama / vLLM (LLM only) | GPU/CPU-bound | Multiple instances |
 | Qdrant | IO/Memory-bound | Native cluster + sharding |
 | PostgreSQL | IO-bound | PgBouncer + read replica |
 | OPA | CPU, in-memory | Horizontal trivial |
@@ -61,17 +64,10 @@ Otherwise you just scale the problem.
        │          └─────────────────┘
        ▼
 ┌──────────────────────────────────┐
-│  Embedding Service Pool          │
-│  ├─ HF TEI 1 (GPU 0)             │
-│  ├─ HF TEI 2 (GPU 1)             │  ← or vLLM multi-GPU
-│  └─ Ollama (CPU Fallback)        │
+│  Multivector Embedding Endpoint  │
+│  (external, EMBEDDING_PROVIDER_  │
+│   URL — scaled by its operator)  │
 └──────────────────────────────────┘
-
-        ┌────────────────────┐
-        │  Reranker Pool     │
-        │  ├─ Reranker 1     │
-        │  └─ Reranker 2     │
-        └────────────────────┘
 
         ┌────────────────────┐
         │  OPA Pool          │
@@ -148,11 +144,11 @@ class EmbeddingCache:
 ```python
 # In embed_text():
 async def embed_text(text: str) -> list[float]:
-    cached = await embedding_cache.get(EMBEDDING_MODEL, text)
+    cached = await embedding_cache.get(multivector.MODEL, text)
     if cached:
         return cached
-    vector = await provider.embed(http, text, EMBEDDING_MODEL)
-    await embedding_cache.set(EMBEDDING_MODEL, text, vector)
+    [vector] = await provider.embed(http, [text], "query")
+    await embedding_cache.set(multivector.MODEL, text, vector)
     return vector
 ```
 
@@ -271,7 +267,7 @@ qdrant-node-1:
 # Create collections with replication:
 # PUT /collections/pb_general
 # {
-#   "vectors": {"size": 768, "distance": "Cosine"},
+#   "vectors": {...muvera / colbert...}, "sparse_vectors": {"bm25": ...},  (see shared/multivector.py)
 #   "shard_number": 3,       ← distributed across all nodes
 #   "replication_factor": 2  ← each shard on 2 nodes
 # }
@@ -284,112 +280,17 @@ Qdrant node is sufficient. Use cluster only when there is measurable demand.
 
 ### Embedding Service Pool
 
-```yaml
-# HF TEI with multiple instances (one per GPU)
-tei-1:
-  image: ghcr.io/huggingface/text-embeddings-inference:latest
-  profiles: ["gpu"]
-  command: ["--model-id", "nomic-ai/nomic-embed-text-v1", "--port", "80"]
-  deploy:
-    resources:
-      reservations:
-        devices:
-          - driver: nvidia
-            device_ids: ["0"]
-            capabilities: [gpu]
-
-tei-2:
-  image: ghcr.io/huggingface/text-embeddings-inference:latest
-  profiles: ["gpu"]
-  command: ["--model-id", "nomic-ai/nomic-embed-text-v1", "--port", "80"]
-  deploy:
-    resources:
-      reservations:
-        devices:
-          - driver: nvidia
-            device_ids: ["1"]
-            capabilities: [gpu]
-
-# Nginx as load balancer in front of TEI instances:
-tei-lb:
-  image: nginx:alpine
-  profiles: ["gpu"]
-  volumes:
-    - ./config/tei-nginx.conf:/etc/nginx/conf.d/default.conf
-  ports:
-    - "8010:80"
-```
-
-```nginx
-# config/tei-nginx.conf
-upstream tei_pool {
-    least_conn;           # shortest queue
-    server tei-1:80;
-    server tei-2:80;
-}
-server {
-    listen 80;
-    location / { proxy_pass http://tei_pool; }
-}
-```
-
-HF TEI supports batch embedding internally (dynamic batching) — multiple
-simultaneous requests are automatically grouped together.
-
----
-
-### Reranker Pool
-
-Stateless, easily horizontal:
-
-```yaml
-reranker:
-  deploy:
-    replicas: 2
-
-# Traefik labels for automatic service discovery:
-labels:
-  - "traefik.enable=true"
-  - "traefik.http.services.reranker.loadbalancer.server.port=8082"
-```
+Embeddings come from one external multivector endpoint (`EMBEDDING_PROVIDER_URL`,
+`POST /v1/embeddings/multivector`, profile `sauerkraut-128-v1`). Scaling it (GPUs, replicas,
+load balancing) is the endpoint operator's concern; Powerbrain only needs the URL. Measured
+re-embedding throughput against the int-ai endpoint: ~13 texts/s.
 
 ---
 
 ### Batch Embedding for the Ingestion Pipeline
 
-During ingestion, many documents are embedded sequentially. The batch API
-can be used (HF TEI + vLLM support `list[str]` input):
-
-```python
-async def embed_batch(texts: list[str]) -> list[list[float]]:
-    """Embeds multiple texts in a single API call."""
-    # Check if in cache
-    results   = [None] * len(texts)
-    uncached  = []
-    indices   = []
-
-    for i, text in enumerate(texts):
-        cached = await embedding_cache.get(EMBEDDING_MODEL, text)
-        if cached:
-            results[i] = cached
-        else:
-            uncached.append(text)
-            indices.append(i)
-
-    if uncached:
-        # Batch call (OpenAI format: input = list)
-        resp = await http.post(f"{EMBEDDING_PROVIDER_URL}/v1/embeddings", json={
-            "model": EMBEDDING_MODEL,
-            "input": uncached,  # list → batch
-        })
-        vectors = [item["embedding"] for item in resp.json()["data"]]
-
-        for idx, text, vector in zip(indices, uncached, vectors):
-            results[idx] = vector
-            await embedding_cache.set(EMBEDDING_MODEL, text, vector)
-
-    return results
-```
+Shipped: `shared/multivector.py` sends texts to the multivector endpoint in batches
+(up to 32 texts / 128 KiB per request); BM25 sparse vectors are computed locally.
 
 ---
 
@@ -437,13 +338,13 @@ mcp-server:
 ### Level 1: Single machine, few agents (current state after P0 fix)
 
 ```
-1× MCP Server → Ollama (CPU) → Qdrant (single) → PostgreSQL (direct)
+1× MCP Server → embedding endpoint → Qdrant (single) → PostgreSQL (direct)
 ```
 
 Sufficient for: development, 1–3 concurrent agents, < 50 req/min
 
 **Fastest improvements:**
-1. Embedding cache (Redis) → immediate -40% Ollama load
+1. Embedding cache (Redis) → immediate -40% embedding-endpoint load
 2. OPA fix (P2-1, Qdrant filter) → immediate -1–2s per search request
 
 ---
@@ -451,9 +352,8 @@ Sufficient for: development, 1–3 concurrent agents, < 50 req/min
 ### Level 2: Single machine with GPU, moderate load
 
 ```
-2× MCP Server → HF TEI (GPU) → Qdrant (single) → PgBouncer → PostgreSQL
-             → vLLM (GPU, optional)
-             → 2× Reranker
+2× MCP Server → embedding endpoint → Qdrant (single) → PgBouncer → PostgreSQL
+             → vLLM (GPU, optional, LLM)
 Traefik as load balancer
 Redis for embedding cache
 ```
@@ -468,11 +368,10 @@ Sufficient for: 5–20 concurrent agents, < 500 req/min
 Traefik Cluster
     ↓
 N× MCP Server (different nodes)
-    → TEI/vLLM Pool (GPU nodes)
+    → embedding endpoint + vLLM pool (GPU nodes, LLM)
     → Qdrant Cluster (3 nodes, sharding + replication)
     → PgBouncer → PG Primary + 1× Read Replica
     → OPA Pool (2–3 instances)
-    → Reranker Pool (GPU or CPU)
 Redis Cluster for embedding cache
 ```
 
@@ -483,7 +382,7 @@ Sufficient for: 50+ concurrent agents, > 1000 req/min
 ### Level 4: Kubernetes
 
 From level 3 onwards, Kubernetes becomes worthwhile: HPA (Horizontal Pod Autoscaler)
-scales MCP server and reranker automatically based on CPU/request rate. Qdrant and
+scales the MCP server automatically based on CPU/request rate. Qdrant and
 PostgreSQL run as StatefulSets.
 
 ```yaml
@@ -565,8 +464,8 @@ worker-safe job queues without Redis/RabbitMQ.
 | PgBouncer | Early | Small | Connection stability |
 | Batch embedding in ingestion | Early | Small | 5–10× ingestion throughput |
 | MCP server horizontal (2–3×) + Traefik | Level 2 | Medium | Parallelism |
-| HF TEI / vLLM instead of Ollama | Level 2 | Medium | Embedding throughput |
-| Reranker pool | Level 2 | Small | Reranking parallelism |
+| vLLM instead of Ollama (LLM) | Level 2 | Medium | Summarization throughput |
+| ~~Reranker pool~~ | — | — | Obsolete: reranker removed |
 | Ingestion job queue | Level 2 | Medium | Decoupling, backpressure |
 | Qdrant cluster | Level 3 | Large | Only needed above > 5M vectors |
 | PG read replica | Level 3 | Medium | Analytics / eval queries |

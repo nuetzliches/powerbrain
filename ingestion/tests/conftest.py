@@ -18,6 +18,32 @@ os.environ.setdefault("SKIP_OPA_STARTUP_CHECK", "true")
 # AUTH_REQUIRED=true (the default) and an empty INGESTION_AUTH_TOKEN.
 # Tests don't run a real ingestion service, so opt out at import time.
 os.environ.setdefault("SKIP_INGESTION_AUTH_STARTUP_CHECK", "true")
+# No Qdrant in unit tests: skip the startup migration, collections count as ready.
+os.environ.setdefault("MULTIVECTOR_MIGRATION_ON_STARTUP", "false")
+
+
+def _fake_doc_vectors(http, texts, input_type):
+    from qdrant_client.http import models as q
+    from shared.multivector import MultiVector
+    return [MultiVector(tokens=[[0.1] * 128], muvera=[0.0] * 10240,
+                        sparse=q.SparseVector(indices=[1], values=[1.0]), input_type=input_type)
+            for _ in texts]
+
+
+@pytest.fixture(autouse=True)
+def _multivector_ready(monkeypatch):
+    """Ingestion tests run with migrated collections and a fake multivector gateway."""
+    try:
+        import ingestion_api
+    except Exception:  # module not importable in this test's context
+        yield
+        return
+    monkeypatch.setattr(ingestion_api.migration_state, "status", "done")
+    provider = MagicMock()
+    provider.embed = AsyncMock(side_effect=_fake_doc_vectors)
+    provider.health_check = AsyncMock(return_value=True)
+    monkeypatch.setattr(ingestion_api, "multivector_provider", provider)
+    yield
 
 
 @pytest.fixture

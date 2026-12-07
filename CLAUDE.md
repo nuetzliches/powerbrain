@@ -15,21 +15,20 @@ Agent/Skill
 ┌─────────────────────────────────────────────────┐
 │  MCP Server (FastAPI, 28 tools)                  │
 │  ├─ OPA Policy Check (every request)            │
-│  ├─ Qdrant Vector Search (oversampled)          │
-│  ├─ Reranker (Cross-Encoder, Top-N)             │
+│  ├─ Qdrant Search (BM25+MUVERA → ColBERT MaxSim)│
 │  ├─ Context Summarization (OPA-controlled)      │
 │  ├─ Sealed Vault (PII pseudonymization)         │
 │  ├─ PostgreSQL (structured data)                │
 │  └─ Audit Log (GDPR-compliant)                  │
 └─────────────────────────────────────────────────┘
-    │           │           │           │
-    ▼           ▼           ▼           ▼
- Qdrant    PostgreSQL     OPA       Reranker
- (vectors)  (data+vault+graph) (policies) (Cross-Enc.)
+    │           │           │
+    ▼           ▼           ▼
+ Qdrant    PostgreSQL     OPA
+ (vectors)  (data+vault+graph) (policies)
     │
     ▼
- Ollama / vLLM / TEI
- (embeddings + summarization, configurable)
+ Multivector embedding endpoint (/v1/embeddings/multivector)
+ Ollama / vLLM (summarization, L0/L1 layers)
 ```
 
 ## Directory Structure
@@ -45,12 +44,14 @@ powerbrain/
 │   ├── config.py           ← read_secret(), build_postgres_url(), pool sizes
 │   ├── llm_provider.py     ← OpenAI-compat LLM provider abstraction
 │   ├── telemetry.py        ← OTel init, trace_operation, MetricsAggregator
-│   ├── rerank_provider.py  ← Configurable reranker backend (Powerbrain/TEI/Cohere)
+│   ├── multivector.py      ← Sauerkraut multivector embedding, BM25, Qdrant schema + search
+│   ├── multivector_migration.py ← Dense → multivector collection migration (aliases)
 │   ├── drift_check.py      ← Embedding drift detection (Art. 15)
-│   ├── embedding_cache.py  ← In-process TTL cache for embeddings
+│   ├── embedding_cache.py  ← In-process TTL cache (multivector query encodings)
 │   └── tests/
 │       ├── test_llm_provider.py
-│       ├── test_rerank_provider.py
+│       ├── test_multivector.py
+│       ├── test_multivector_migration.py
 │       ├── test_telemetry.py
 │       ├── test_embedding_cache.py
 │       └── test_drift_check.py
@@ -59,10 +60,6 @@ powerbrain/
 │   ├── graph_service.py   ← Knowledge Graph (Apache AGE)
 │   ├── compliance_doc.py  ← EU AI Act Annex IV generator
 │   ├── policy_admin_page.py ← (reserved for future UI)
-│   ├── Dockerfile
-│   └── requirements.txt
-├── reranker/
-│   ├── service.py         ← Cross-Encoder service
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── ingestion/
@@ -182,14 +179,12 @@ powerbrain/
 | Service       | Port  | Technology                         | Purpose                          |
 |---------------|-------|------------------------------------|----------------------------------|
 | mcp-server    | 8080  | Python, FastAPI, MCP SDK           | Single agent access point        |
-| reranker      | 8082  | Python, sentence-transformers      | Cross-Encoder reranking          |
 | ingestion     | 8081  | Python, FastAPI                    | ETL, chunking, embedding         |
 | qdrant        | 6333  | Qdrant                             | Vector database                  |
 | postgres      | 5432  | PostgreSQL 16 + Apache AGE         | Structured data + graph + audit  |
 | opa           | 8181  | Open Policy Agent                  | Policy engine + access control   |
-| ollama        | 11434 | Ollama (optional, `local-llm`)     | Local embeddings + summarization |
+| ollama        | 11434 | Ollama (optional, `local-llm`)     | Local LLM (summarization, L0/L1) |
 | vllm          | 8000  | vLLM (optional, `gpu` profile)     | Production LLM serving           |
-| tei           | 8010  | HF TEI (optional, `gpu` profile)   | Production embedding serving     |
 | caddy         | 80/443| Caddy 2 (optional, `tls` profile)  | TLS reverse proxy                |
 | git server    | —     | Any Git server (external, optional)| Git repos, policies, schemas     |
 | prometheus    | 9090  | Prometheus                         | Metrics collection               |
@@ -211,22 +206,39 @@ Every data object has a classification level:
 
 OPA checks classification on **every** MCP request.
 
-### Search Pipeline (3-stage)
-1. **Qdrant** returns `top_k × 5` results (oversampling)
+### Search Pipeline (3-stage, no reranker model)
+1. **Qdrant** ranks candidates and returns `top_k × 5` results (oversampling): BM25 + MUVERA
+   prefetch (`MULTIVECTOR_CANDIDATES`, default 200) → exact ColBERT MaxSim
 2. **OPA** filters by policy and classification
-3. **Reranker** scores query-document relevance, returns top-k
+3. **Top-k** with optional metadata boosts (`rerank_options`)
 
-Reranker backend is configurable via `RERANKER_BACKEND`:
-- `powerbrain` (default) — built-in Cross-Encoder service
-- `tei` — HuggingFace Text Embeddings Inference `/v1/rerank` (`texts[]` payload)
-- `infinity` — Infinity (`michaelf34/infinity`) `/v1/rerank`, Cohere-style `documents[]` schema (self-hosted)
-- `cohere` — Cohere Rerank API v2 `/v2/rerank` (external, requires API key)
+Embedding (`shared/multivector.py`, the mechanism the NEXUS apps use on int-ai, ported from
+nexus-belegio):
+- `POST {EMBEDDING_PROVIDER_URL}/v1/embeddings/multivector`, model `nutsai-sauerkraut-colbert-115m`,
+  profile `sauerkraut-128-v1`: 128-dim ColBERT token vectors (documents ≤512, queries 32 tokens) +
+  10240-dim MUVERA. BM25 sparse is computed client-side (fastembed `Qdrant/bm25`, german), baked
+  into the mcp-server and ingestion images (`FASTEMBED_CACHE_PATH`)
+- Qdrant named vectors `muvera` (DOT, on_disk), `colbert` (MAX_SIM, HNSW off), sparse `bm25` (IDF)
+- The endpoint is a hard dependency for ingest and search; there is no local fallback
+- MaxSim is an unbounded sum, not a probability: `rerank_score` is the score relative to the best
+  hit (0..1), so `rerank_options` boosts keep their meaning (0.1 = 10 % of the best hit).
+  `rerank_query` is accepted for client compatibility and ignored
+- Env: `EMBEDDING_PROVIDER_URL`, `EMBEDDING_API_KEY`, `MULTIVECTOR_CANDIDATES`,
+  `MULTIVECTOR_QUERY_CACHE_SIZE` (mcp-server), `MULTIVECTOR_MIGRATION_ON_STARTUP` (ingestion)
 
-Abstraction: `shared/rerank_provider.py` (follows `shared/llm_provider.py` pattern).
-If the reranker is down → graceful fallback to Qdrant ordering.
+Collections and migration (`shared/multivector_migration.py`):
+- `pb_general`/`pb_code`/`pb_rules` are Qdrant aliases for `<name>_mv1`, so delete, retention,
+  sync and snapshot paths keep using the stable names. The ingestion service creates them on startup
+- A legacy dense collection is re-embedded on ingestion startup from its payload `text` (already
+  pseudonymized, so the PII pipeline is not bypassed), point IDs and payloads kept 1:1; the dense
+  collection stays as frozen copy `<name>_dense1` for a rollback, then the alias is switched.
+  While it runs, writes get 503 (`Retry-After: 60`) and search returns "being migrated"; progress
+  in ingestion `/health` → `multivector_migration`
+- Avoid that window: `scripts/reindex_multivector.py build` while the old release serves, then
+  deploy (only the delta is embedded). Also `status`, `migrate`, `rollback --yes`
 
 ### Context Summarization (OPA-controlled)
-After search and reranking, summarization is policy-controlled:
+After search and ranking, summarization is policy-controlled:
 - `pb.summarization.summarize_allowed` — all roles except viewer may request summaries
 - `pb.summarization.summarize_required` — confidential data: only summaries, never raw chunks
 - `pb.summarization.summarize_detail` — restricted data gets `brief` summaries only
@@ -251,14 +263,14 @@ Access to originals requires:
 Art. 17 deletion: delete vault mapping → pseudonyms become irreversible.
 
 ### MCP Tools (28)
-- `search_knowledge` — Semantic search (Qdrant + reranking); supports `summarize`, `summary_detail`, `rerank_options` (incl. `boost_corrections`); optional PII originals via vault token; metadata PII redaction
+- `search_knowledge` — Semantic search (Qdrant multivector, ColBERT MaxSim); supports `summarize`, `summary_detail`, `rerank_options` (incl. `boost_corrections`); optional PII originals via vault token; metadata PII redaction
 - `query_data` — Structured queries (PostgreSQL)
 - `get_rules` — Business rules for a context
 - `check_policy` — OPA policy evaluation
 - `ingest_data` — Ingest new data
 - `get_classification` — Classification lookup
 - `list_datasets` — List available datasets
-- `get_code_context` — Code search (Qdrant + reranking); supports `summarize` and `summary_detail`; metadata PII redaction
+- `get_code_context` — Code search (Qdrant multivector, ColBERT MaxSim); supports `summarize` and `summary_detail`; metadata PII redaction
 - `graph_query` — Knowledge graph queries (nodes, relationships, paths); PII-masked output
 - `graph_mutate` — Knowledge graph mutations (developer/admin only); PII-masked output
 - `get_document` — Retrieve document by ID at specific context layer (L0/L1/L2) for progressive loading
@@ -329,15 +341,13 @@ Syncs GitHub repository contents into the knowledge base as a data source.
 **Default skip patterns:** Binary files, `.git/`, `node_modules/`, `vendor/`, `__pycache__/`, lock files. Additional filtering via include/exclude globs in config.
 
 ### LLM Provider Abstraction
-Embedding and Summarization use the OpenAI-compatible API (`/v1/embeddings`, `/v1/chat/completions`).
-Each can be pointed to a different backend via environment variables:
-- `EMBEDDING_PROVIDER_URL` + `EMBEDDING_MODEL` — for vector embeddings
-- `LLM_PROVIDER_URL` + `LLM_MODEL` — for summarization/generation
-- Optional API keys: `EMBEDDING_API_KEY`, `LLM_API_KEY`
+Summarization and L0/L1 layer generation use the OpenAI-compatible chat API (`/v1/chat/completions`):
+- `LLM_PROVIDER_URL` + `LLM_MODEL` (+ optional `LLM_API_KEY`), `SUMMARIZATION_*` to split the pool
 
-Falls back to `OLLAMA_URL` if provider URLs not set. Supports Ollama, vLLM, HF TEI, infinity, OpenAI.
-Implementation: `shared/llm_provider.py` — `EmbeddingProvider` and `CompletionProvider` classes.
-Optional GPU stack: `docker compose --profile gpu up -d` (vLLM + HF TEI).
+Falls back to `OLLAMA_URL` if not set. Supports Ollama, vLLM, OpenAI.
+Implementation: `shared/llm_provider.py` — `CompletionProvider`. Embeddings are not part of this
+abstraction: see Search Pipeline (`shared/multivector.py`, `EMBEDDING_PROVIDER_URL`).
+Optional GPU stack: `docker compose --profile gpu up -d` (vLLM).
 
 ### AI Provider Proxy (optional)
 Optional gateway activated via `docker compose --profile proxy up`.
@@ -415,19 +425,11 @@ When answering compliance questions or recommending architecture changes, distin
 
 # Or manually:
 cp .env.example .env
-# Edit .env: PG_PASSWORD (and optionally FORGEJO_URL for Git server integration)
+# Edit .env: EMBEDDING_PROVIDER_URL + EMBEDDING_API_KEY (multivector endpoint, required),
+# PG_PASSWORD (and optionally FORGEJO_URL for Git server integration)
 
-docker compose --profile local-llm --profile local-reranker up -d
-
-# Pull embedding model
-docker exec pb-ollama ollama pull nomic-embed-text
-
-# Create Qdrant collections
-for col in pb_general pb_code pb_rules; do
-  curl -s -X PUT "http://localhost:6333/collections/$col" \
-    -H 'Content-Type: application/json' \
-    -d '{"vectors":{"size":768,"distance":"Cosine"}}'
-done
+docker compose --profile local-llm up -d
+# The ingestion service creates the multivector Qdrant collections on startup.
 ```
 
 ### Production with TLS
@@ -440,7 +442,7 @@ docker compose --profile tls up -d
 ```bash
 curl http://localhost:6333/healthz        # Qdrant
 curl http://localhost:8181/health          # OPA
-curl http://localhost:8082/health          # Reranker
+curl http://localhost:8081/health          # Ingestion (incl. multivector_migration)
 curl http://localhost:11434/api/tags       # Ollama
 ```
 
@@ -513,22 +515,22 @@ docker run --rm -v "$(pwd):/app" -w /app python:3.12-slim bash -c "
     -r ingestion/requirements.txt \
     -r pb-proxy/requirements.txt \
     fastapi uvicorn pydantic prometheus-client pyyaml python-dotenv &&
-  PYTHONPATH=.:mcp-server:ingestion:reranker:pb-proxy \
+  PYTHONPATH=.:mcp-server:ingestion:pb-proxy \
   python -m pytest -m 'not integration' --tb=short -q \
     --cov=shared --cov=mcp-server --cov=ingestion \
-    --cov=reranker --cov=pb-proxy --cov=worker \
+    --cov=pb-proxy --cov=worker \
     --cov-report=term-missing:skip-covered \
     --cov-fail-under=80
 "
 ```
 
 ### Performance Caches (T1)
-- **Embedding Cache** — In-process TTL cache (`shared/embedding_cache.py`). SHA-256 key of `model:text`. Configurable via `EMBEDDING_CACHE_SIZE` (default 2048), `EMBEDDING_CACHE_TTL` (default 3600s), `EMBEDDING_CACHE_ENABLED`.
+- **Query Embedding Cache** — In-process TTL cache (`shared/embedding_cache.py`) for multivector query encodings in the MCP server. SHA-256 key of `model:text`. Size via `MULTIVECTOR_QUERY_CACHE_SIZE` (default 256), `EMBEDDING_CACHE_TTL` (default 3600s), `EMBEDDING_CACHE_ENABLED`.
 - **OPA Result Cache** — TTL cache for `check_opa_policy()` in MCP server. Key: `(role, classification, action)`. Only `pb.access.allow` is cached (deterministic). Configurable via `OPA_CACHE_TTL` (default 60s), `OPA_CACHE_ENABLED`.
-- **Batch Embedding** — `EmbeddingProvider.embed_batch()` sends multiple texts in one `/v1/embeddings` request. Used by ingestion pipeline with cache-aware partial batching.
+- **Batch Embedding** — `MultivectorProvider.embed()` batches up to 32 texts / 131072 chars per `/v1/embeddings/multivector` request, retrying 408/425/429/5xx with `Retry-After`.
 
 ### Structured Telemetry
-All 4 services (mcp-server, proxy, reranker, ingestion) share a common telemetry module (`shared/telemetry.py`):
+All 3 services (mcp-server, proxy, ingestion) share a common telemetry module (`shared/telemetry.py`):
 
 - **OTel Tracing** — `init_telemetry(service_name)` creates TracerProvider + OTLP exporter to Tempo. Auto-instrumentation for FastAPI, httpx and httpx2 (W3C `traceparent` propagation). Both HTTP clients are instrumented because the MCP SDK speaks httpx2 from 2.0 on while the services' own calls use httpx — instrumenting only one leaves the proxy → mcp-server hop as an orphan trace. Configurable via `OTEL_ENABLED` (default `true`), `OTLP_ENDPOINT` (default `http://tempo:4317`).
 - **Per-Request Telemetry** — `RequestTelemetry` + `PipelineStep` dataclasses accumulate timing breakdown per request. `trace_operation()` context manager creates OTel span and records step simultaneously. Responses include `_telemetry` block when `TELEMETRY_IN_RESPONSE=true` (default).
@@ -537,7 +539,7 @@ All 4 services (mcp-server, proxy, reranker, ingestion) share a common telemetry
 
 ## Completed Features
 
-1. ✅ **Reranking** — Cross-Encoder service
+1. ✅ **Reranking** — Cross-Encoder service (removed: superseded by ColBERT MaxSim, see 38)
 2. ✅ **Knowledge Graph** — Apache AGE
 3. ✅ **Evaluation + Feedback Loop** — `init-db/004_evaluation.sql`, MCP tools `submit_feedback`/`get_eval_stats`
 4. ✅ **Knowledge Versioning** — `init-db/005_versioning.sql`, `ingestion/snapshot_service.py`
@@ -550,15 +552,15 @@ All 4 services (mcp-server, proxy, reranker, ingestion) share a common telemetry
 11. ✅ **Proxy Model Discovery** — `GET /v1/models` endpoint for OpenAI-compatible client integration
 12. ✅ **Proxy SSE Streaming** — Simulated streaming via SSE chunks for `stream: true` requests
 13. ✅ **Passthrough Routing** — Dual-mode model routing: aliases via Router + `provider/model` passthrough via direct LiteLLM
-14. ✅ **LLM Provider Abstraction** — OpenAI-compatible provider layer (`shared/llm_provider.py`), configurable backends for embedding + summarization, optional GPU stack (vLLM + TEI)
+14. ✅ **LLM Provider Abstraction** — OpenAI-compatible provider layer (`shared/llm_provider.py`), configurable backends for summarization (embeddings moved to `shared/multivector.py`, 38), optional GPU stack (vLLM)
 15. ✅ **Context Layers (L0/L1/L2)** — Pre-computed abstracts (L0, ~100 tokens) and overviews (L1, ~500 tokens) at ingestion, `layer` param on search, `get_document` tool for drill-down (progressive loading, no separate OPA policy — access controlled by `pb.access`)
 16. ✅ **Proxy Authentication** — ASGI middleware (`pb-proxy/middleware.py`) for global `pb_` API-key auth, identity propagation to MCP servers
 17. ✅ **Multi-MCP-Server Aggregation** — Proxy aggregates tools from N MCP servers with per-server auth, prefix namespacing, and OPA-controlled access (`pb.proxy.mcp_servers_allowed`)
 18. ✅ **T1 Production Hardening** — Embedding cache (in-process LRU), batch embedding API, OPA result cache, configurable PG pool sizes, Docker health checks for all services
-19. ✅ **Structured Telemetry** — Shared OTel module (`shared/telemetry.py`), per-request `_telemetry` in search/chat responses, `/metrics/json` endpoints on all 4 services (mcp-server, proxy, reranker, ingestion), W3C traceparent propagation via auto-instrumented httpx + httpx2
+19. ✅ **Structured Telemetry** — Shared OTel module (`shared/telemetry.py`), per-request `_telemetry` in search/chat responses, `/metrics/json` endpoints on all services (mcp-server, proxy, ingestion; reranker removed in the multivector cutover), W3C traceparent propagation via auto-instrumented httpx + httpx2
 20. ✅ **Per-Provider Key Management** — Flexible LLM API key resolution (central/user/hybrid modes) via `provider_keys` in `litellm_config.yaml`, `X-Provider-Key` header support
 21. ✅ **PII Scan Observability & Strict Defaults** — `PII_SCAN_FORCED` defaults to `true` (fail-closed). Telemetry step `pii_pseudonymize` includes `mode`, `entities_found`, `entity_types`, `fail_mode`. OPA policy `pb.proxy.pii_scan_forced` defaults to `true`, admin can override via `pii_scan_forced_override: false`
-22. ✅ **Reranker Provider Abstraction** — Configurable reranker backend via `RERANKER_BACKEND` env var (`powerbrain`/`tei`/`cohere`). Strategy pattern in `shared/rerank_provider.py`, transparent format translation, graceful fallback preserved
+22. ✅ **Reranker Provider Abstraction** — Configurable reranker backend via `RERANKER_BACKEND` env var (`powerbrain`/`tei`/`cohere`). Strategy pattern in `shared/rerank_provider.py`, transparent format translation, graceful fallback preserved. Removed in the multivector cutover (38)
 23. ✅ **Data-Driven OPA Policies** — All business data (access matrix, purposes, retention, field redaction, pricing/workflow/compliance rules, PII entity types, proxy config) extracted from Rego into `opa-policies/pb/data.json`. Rego files contain only logic, data is configurable via JSON without Rego knowledge. JSON Schema validation (`policy_data_schema.json`). Full OPA test coverage: 85 tests across all 5 policy packages.
 24. ✅ **Graph Query PII Masking (B-30)** — `graph_query` and `graph_mutate` results PII-scanned via ingestion `/scan` endpoint before returning. Recursive walker masks firstname, lastname, email, phone, name. Graceful degradation on scanner failure.
 25. ✅ **Metadata PII Redaction (B-31)** — `search_knowledge` and `get_code_context` redact PII-sensitive metadata keys based on configurable mapping (`pii_metadata_fields` in `pii_config.yaml`) + OPA `fields_to_redact` policy. Fail-closed on OPA failure.
@@ -577,11 +579,13 @@ All 4 services (mcp-server, proxy, reranker, ingestion) share a common telemetry
 
 34. ✅ **Pipeline Inspector (Demo Tab E) + `/preview` endpoint** — New dry-run endpoint `POST /preview` on the ingestion service runs the full pipeline (optional extract from base64 → Presidio scan → quality-score + OPA ingestion gate → OPA privacy decision) without persisting to PostgreSQL or Qdrant. Returns a structured `{extract, scan, quality, privacy, summary}` payload with per-phase timings. Demo Tab E renders the phases as a narrative with fixture docs representing the main adapter types (`demo/fixtures/sharepoint_rahmenvertrag.md`, `outlook_support_request.txt`, `github_readme.md`) plus optional file upload. Classification / source_type / legal_basis are editable per run so a presenter can toggle between `encrypt_and_store` (vault) and `block` (missing legal basis) live. 8 new unit tests in `ingestion/tests/test_preview_endpoint.py` cover the contract + validation + quality-gate + privacy-action paths.
 
-35. ✅ **Semantic PII Verifier** — Optional precision layer that sits between Presidio's `scan_text` output and the rest of the pipeline. Presidio is excellent at recall but flags German compound nouns (`Zahlungsstatus`, `Geschäftsführer`, `Sparkasse Köln`) as PERSON/LOCATION. The verifier catches those false positives without touching recall. New `shared/pii_verify_provider.py` abstraction (same factory pattern as `rerank_provider.py`) with two backends: `noop` (community default, pass-through) and `llm` (OpenAI-compatible chat, e.g. Ollama/qwen2.5:3b). Pattern types (IBAN, email, phone, DOB) skip the verifier — their Presidio score is already trustworthy. Ambiguous types batch into a single low-temperature chat call per document with ±60-char context windows. Fail-open on any error: unreachable LLM, malformed JSON, timeout → keep every candidate Presidio generated. OPA-policy-driven backend via `pb.config.ingestion.pii_verifier.{enabled,backend,min_confidence_keep}` so admins flip runtime behaviour through `manage_policies` without restarting ingestion. Prometheus: `pb_ingestion_pii_verifier_calls_total{entity_type,backend,result}` + `pb_ingestion_pii_verifier_duration_seconds{backend}`. Applied both in the production `ingest_text_chunks` per-chunk loop and in the `/preview` dry-run so demo Tab E can render `{input, forwarded, reviewed, kept, reverted}` stats live, with a `verifier.before` snapshot for contrast. Live verification on the NovaTech SharePoint fixture: 9 raw Presidio candidates → 6 after verifier (3 false positives removed) in ~12 s on qwen2.5:3b CPU. Docs: `docs/pii-verifier.md` (architecture + configuration) + `docs/pii-custom-model.md` (long-horizon roadmap for a fine-tuned German PII model — triggers, phases, why we're not building it today).
+35. ✅ **Semantic PII Verifier** — Optional precision layer that sits between Presidio's `scan_text` output and the rest of the pipeline. Presidio is excellent at recall but flags German compound nouns (`Zahlungsstatus`, `Geschäftsführer`, `Sparkasse Köln`) as PERSON/LOCATION. The verifier catches those false positives without touching recall. New `shared/pii_verify_provider.py` abstraction (small factory pattern) with two backends: `noop` (community default, pass-through) and `llm` (OpenAI-compatible chat, e.g. Ollama/qwen2.5:3b). Pattern types (IBAN, email, phone, DOB) skip the verifier — their Presidio score is already trustworthy. Ambiguous types batch into a single low-temperature chat call per document with ±60-char context windows. Fail-open on any error: unreachable LLM, malformed JSON, timeout → keep every candidate Presidio generated. OPA-policy-driven backend via `pb.config.ingestion.pii_verifier.{enabled,backend,min_confidence_keep}` so admins flip runtime behaviour through `manage_policies` without restarting ingestion. Prometheus: `pb_ingestion_pii_verifier_calls_total{entity_type,backend,result}` + `pb_ingestion_pii_verifier_duration_seconds{backend}`. Applied both in the production `ingest_text_chunks` per-chunk loop and in the `/preview` dry-run so demo Tab E can render `{input, forwarded, reviewed, kept, reverted}` stats live, with a `verifier.before` snapshot for contrast. Live verification on the NovaTech SharePoint fixture: 9 raw Presidio candidates → 6 after verifier (3 false positives removed) in ~12 s on qwen2.5:3b CPU. Docs: `docs/pii-verifier.md` (architecture + configuration) + `docs/pii-custom-model.md` (long-horizon roadmap for a fine-tuned German PII model — triggers, phases, why we're not building it today).
 
 36. ✅ **Edition Boundary Transparency** — Made the chat-path bypass on Anthropic consumer plans (Pro/Max) explicit at every customer-facing touchpoint. New `docs/compliance-claude-desktop.md` one-pager with the three-tier mitigation model (real-time proxy / detective chat-history ingest / endpoint DLP), DPA vs EU AI Act distinction, scenario recommendations and DPO question list. `docs/editions.md` gained a "Edition boundary" section with the three-data-paths matrix (ingest / tool calls / chat content), explicitly stating that ingest + tool calls are protected in both editions and only the free chat channel is bypassed without `pb-proxy`. `docs/gdpr-external-ai-services.md` DPA table broken down by plan, assessment matrix extended with Powerbrain configurations. CLAUDE.md, README.md, `docs/getting-started.md` cross-link to the new docs. Tonfall sachlich-neutral im Hauptdokument, warnend (⚠️) nur in der GDPR-Doku. PR #153.
 
 37. ✅ **Privacy Incident MCP Tools (B-47, GDPR Art. 33/34)** — Five MCP tools surface the existing `privacy_incidents` schema: `report_breach` (any role; agents may flag detections), `list_incidents` (admin; `attention=true` uses `v_incidents_requiring_attention` view), `assess_incident` (admin; OPA-driven risk-score with `force_notifiable`/`force_not_notifiable` overrides; falls through to `under_review` or `false_positive`), `notify_authority` (admin; records Art. 33 notification with method + ref in `containment_actions.authority_notification`), `notify_data_subject` (admin; first call moves status, later calls append to `containment_actions.subject_notifications` ledger). OPA package `pb.incidents` with data-driven risk scoring (high/medium/low PII weights × subject brackets × category multiplier × notifiable_threshold), all configurable via `pb.config.incidents` in `data.json`. New worker job `incident_deadline_check` (every 15 min) classifies open incidents into `warning`/`critical`/`overdue` buckets via Prometheus gauges; three alert rules in `monitoring/alerting_rules.yml` (`IncidentAssessmentOverdue`, `IncidentNotificationDeadlineImminent`, `IncidentNotificationOverdue`) cover the 24h/48h/72h deadline. 19 MCP-tool tests + 21 OPA tests. Powerbrain documents the evidence chain — outbound notification (email to authority, letter to subject) remains an organisational workflow.
+
+38. ✅ **Multivector Cutover (nutsAI#9)** — Retrieval switched completely to the mechanism the NEXUS apps use: Sauerkraut ColBERT multivector embedding (`/v1/embeddings/multivector`, profile `sauerkraut-128-v1`) + client-side BM25, BM25/MUVERA prefetch and exact ColBERT MaxSim in Qdrant (`shared/multivector.py`). Dense embedding path, `reranker/` service, `shared/rerank_provider.py`, `local-reranker` profile and the TEI service removed. `rerank_score` = MaxSim relative to the best hit, `rerank_options` boosts kept (Timecockpit unchanged), `rerank_query` ignored. Collections via Qdrant aliases (`<name>_mv1`); the ingestion service creates them and migrates legacy dense collections on startup from the pseudonymized payload text (frozen `<name>_dense1` copy for rollback, writes 503 meanwhile, progress in `/health`), pre-build via `scripts/reindex_multivector.py build`. Drift baseline re-seeds on a dimension change. NovaTech test corpus (26 queries): multivector Hit@1 0.962 / MRR 0.981 at p50 0.16 s vs dense 0.923 / 0.962 / 0.26 s and dense+Cross-Encoder 1.0 / 1.0 / 1.29 s.
 
 Details on all features: see `docs/architecture.md`
 
@@ -594,7 +598,7 @@ Details on all features: see `docs/architecture.md`
 - SQL migrations numbered: `001_schema.sql`, `002_privacy.sql`, ...
 - Docker images: multi-stage where useful, Alpine-based where possible
 - Environment variables for all configuration (no hardcoded values)
-- Graceful degradation: every service must work without the reranker
+- Graceful degradation: every service must work without optional dependencies (summarization LLM, OPAL, proxy); the multivector embedding endpoint is a hard dependency for ingest and search
 - Docker Secrets supported via `_read_secret()` with env var fallback
 - Python dependencies pinned exactly (`==`), never open ranges — see below
 
@@ -641,7 +645,7 @@ All project-specific identifiers use the `pb` (Powerbrain) prefix consistently:
 | OPA data paths | `/v1/data/pb/` | `/v1/data/pb/access/allow` |
 | DB user | `pb_admin` | |
 | DB name | `powerbrain` | |
-| Prometheus metrics | `pb_<service>_` | `pb_mcp_requests_total`, `pb_reranker_duration_seconds` |
+| Prometheus metrics | `pb_<service>_` | `pb_mcp_requests_total`, `pb_ingestion_pii_verifier_calls_total` |
 | Qdrant collections | `pb_<type>` | `pb_general`, `pb_code`, `pb_rules` |
 | Logger names | `pb-<component>` | `pb-mcp`, `pb-ingestion`, `pb-graph` |
 | Git repos | `pb-<name>` | `pb-policies`, `pb-schemas` (any Git server) |
@@ -658,9 +662,8 @@ Implementation plans and design specs are stored centrally:
 | Decision | Chosen | Alternatives | Reason |
 |---|---|---|---|
 | Vector DB | Qdrant | Milvus, ChromaDB | Best perf + filtering + clustering |
-| Embedding | nomic-embed-text (768d) | mxbai-embed-large | Quality/speed balance |
-| Reranker | ms-marco-MiniLM-L-6-v2 | bge-reranker-v2-m3 | Fast; multilingual as option |
-| Reranker Abstraction | Strategy pattern (`shared/rerank_provider.py`) | Hardcoded HTTP call | Supports TEI, Cohere, custom backends |
+| Embedding + ranking | Sauerkraut ColBERT multivector (128d tokens + MUVERA) + BM25, MaxSim in Qdrant | nomic-embed-text 768d / 1024d dense + Cross-Encoder | Same mechanism as the NEXUS apps; GermanDPR nDCG@10 0.845 at p95 0.26 s vs 0.838 at 5.3 s with dense + Cross-Encoder; no reranker service to operate |
+| Collection switch | Qdrant aliases (`pb_general` → `pb_general_mv1`) | Name suffix per profile | Delete/retention/sync/snapshot paths keep stable names |
 | Summarization | qwen2.5:3b (Ollama) | llama3.2:3b | Small, fast, good instruction following |
 | Policy Engine | OPA (Rego) | Cerbos, GoRules | CNCF standard, battle-tested |
 | PII Scanner | Presidio | spaCy NER | Broad entity detection + extensible |
@@ -669,7 +672,7 @@ Implementation plans and design specs are stored centrally:
 | PII Storage | Sealed Vault (Dual) | Destructive masking, full encryption | Reversible, searchable, GDPR-compliant |
 | TLS | Caddy (optional profile) | Nginx, Traefik | Zero-config HTTPS, simple Caddyfile |
 | Secrets | Docker Secrets + env fallback | Vault, SOPS | Simple, no extra infrastructure |
-| LLM Provider | OpenAI-compat (`shared/llm_provider.py`) | Direct Ollama API | Supports vLLM, TEI, infinity, any OpenAI-compat |
+| LLM Provider | OpenAI-compat (`shared/llm_provider.py`) | Direct Ollama API | Supports vLLM, any OpenAI-compat chat API |
 
 ## Pre-Public Checklist
 

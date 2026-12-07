@@ -17,5 +17,5 @@ What does this PR do and why?
 
 - [ ] Code follows project conventions (async/await, type hints, Pydantic models)
 - [ ] No hardcoded secrets or internal URLs
-- [ ] Graceful degradation preserved (reranker down, OPA down, etc.)
+- [ ] Graceful degradation preserved (embedding endpoint down, OPA down, etc.)
 - [ ] CLAUDE.md updated if architecture changed

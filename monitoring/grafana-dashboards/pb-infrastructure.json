@@ -31,18 +31,6 @@
       }]
     },
     {
-      "id": 3,
-      "type": "timeseries",
-      "title": "Reranker Modell-Ladezeit",
-      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
-      "targets": [{
-        "datasource": "Prometheus",
-        "expr": "pb_reranker_model_load_seconds_sum / pb_reranker_model_load_seconds_count",
-        "legendFormat": "avg Ladezeit"
-      }],
-      "fieldConfig": { "defaults": { "unit": "s" } }
-    },
-    {
       "id": 4,
       "type": "timeseries",
       "title": "OPA Policy-Entscheidungen/min",

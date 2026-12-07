@@ -347,6 +347,30 @@ class TestAccuracyMetrics:
         assert sorted(summary["drifted"]) == ["pb_code", "pb_general", "pb_rules"]
         assert summary.get("skipped") == []
 
+    async def test_dimension_change_reseeds_baseline(self):
+        """After the multivector cutover the stored centroid has the old
+        dimension: a new baseline is seeded instead of reporting no signal."""
+        ctx = _ctx()
+        ctx.pg_pool.fetchval.return_value = True
+        ctx.pg_pool.fetch.return_value = []
+
+        from unittest.mock import MagicMock as MM
+        old_row = MM()
+        old_row.__getitem__ = lambda s, k: {
+            "id": 1, "sample_count": 100, "embedding_dim": 2, "centroid": [1.0, 0.0],
+        }[k]
+        ctx.pg_pool.fetchrow.return_value = old_row
+        ctx.http_client.get.return_value = self._opa_response()
+        ctx.http_client.post.return_value = self._make_qdrant_response(5, dim=4)
+
+        summary = await accuracy_metrics.run(ctx)
+
+        inserts = [c for c in ctx.pg_pool.execute.call_args_list
+                   if "INSERT INTO embedding_reference_set" in c.args[0]]
+        assert len(inserts) == 3 and all(c.args[3] == 4 for c in inserts)
+        assert len(summary["drift"]) == 3
+        assert not summary["drifted"]
+
     async def test_zero_fresh_vectors_marks_skipped(self):
         """When Qdrant returns no fresh vectors, the collection must
         appear in summary['skipped'] (not silently in 'drift')."""
@@ -425,6 +449,19 @@ class TestAccuracyMetrics:
         )
         # Should pick "alpha" (sorted first)
         assert vectors == [[1.0, 2.0], [3.0, 4.0]]
+
+    async def test_sample_collection_vectors_requests_muvera_only(self):
+        """Only the MUVERA vector is requested and used."""
+        ctx = _ctx()
+        resp = _make_response({
+            "result": {"points": [{"id": 0, "vector": {"muvera": [0.5, 0.5]}}]}
+        })
+        ctx.http_client.post.return_value = resp
+
+        vectors = await accuracy_metrics._sample_collection_vectors(ctx, "pb_general", 10)
+
+        assert vectors == [[0.5, 0.5]]
+        assert ctx.http_client.post.call_args.kwargs["json"]["with_vector"] == ["muvera"]
 
     async def test_ensure_baseline_exists_no_insert(self):
         """When baseline already exists, no INSERT is executed."""

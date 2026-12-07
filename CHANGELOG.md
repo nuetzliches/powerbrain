@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Retrieval switches completely to the multivector mechanism the NEXUS apps use
+(nuetzliches/nutsAI#9). This is a breaking change for deployments: the
+embedding endpoint must serve `/v1/embeddings/multivector`, and existing
+collections are migrated on the first ingestion start.
+
+### Changed
+
+- **Embedding and search are multivector-only** (`shared/multivector.py`): Sauerkraut
+  ColBERT token vectors + MUVERA from `POST {EMBEDDING_PROVIDER_URL}/v1/embeddings/multivector`
+  (profile `sauerkraut-128-v1`) plus client-side BM25 (fastembed `Qdrant/bm25`, baked into the
+  images). Qdrant fetches BM25/MUVERA candidates and ranks them exactly with ColBERT MaxSim;
+  `top_k × 5` still reach the OPA filter. `EMBEDDING_PROVIDER_URL` is required (no Ollama fallback).
+- `rerank_score` is now the MaxSim score relative to the best hit of the search (0..1);
+  `rerank_options` boosts keep working on that scale. `rerank_query` is accepted and ignored.
+- Qdrant collections `pb_general`/`pb_code`/`pb_rules` are aliases for `<name>_mv1`, created by
+  the ingestion service on startup. Legacy dense collections are re-embedded on startup from their
+  (already pseudonymized) payload text with point IDs and payloads kept, a frozen copy
+  `<name>_dense1` stays for rollback. Meanwhile writes get `503` (`Retry-After: 60`), search
+  reports "being migrated", and ingestion `/health` shows the progress
+  (`MULTIVECTOR_MIGRATION_ON_STARTUP`, default `true`).
+- Quickstart, seed and E2E fixtures no longer create 768-dim collections or pull
+  `nomic-embed-text`; they wait for the ingestion service's collections instead.
+- The accuracy-drift job samples only the `muvera` vector and re-seeds its baseline when the
+  embedding dimension changes (otherwise the old centroid would report "no signal" forever).
+- `evaluation/run_eval.py` evaluates the multivector search.
+- New pinned dependency `fastembed==0.9.1` (mcp-server, ingestion).
+
+### Added
+
+- `scripts/reindex_multivector.py` — `build` (pre-build `<name>_mv1` while the previous release
+  still serves, so the startup migration only embeds the delta), `migrate`, `status`,
+  `rollback --yes`.
+
+### Removed
+
+- The `reranker/` service and image, `shared/rerank_provider.py`, the `local-reranker` compose
+  profile, `RERANKER_*` settings, the reranker health indicator (R-04), transparency entry,
+  Prometheus job, metrics and alerts (`RerankerDown`, `HighRerankerFallbackRate`,
+  `HighRerankerLatency`; `RerankerScoreDrift` is now `RankScoreDrift`), and the dashboard panels.
+- The dense embedding path (`EmbeddingProvider`, `EMBEDDING_MODEL`) and the TEI service of the
+  `gpu` profile.
+- `scripts/seed_demo_search_data.py` and `scripts/smoke_search_first_mvp.py` (wrote dense vectors
+  directly into Qdrant and tested the reranker fallback).
+
 ## [0.12.3] - 2026-08-18
 
 Unlike 0.12.2 this one does touch the images: the knowledge-graph write path

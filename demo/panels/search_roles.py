@@ -1,7 +1,7 @@
 """Tab A — Same question, different answers.
 
 Runs the same search with two API keys (analyst vs. viewer) and shows
-the side-by-side result set, classification badges, and rerank scores.
+the side-by-side result set, classification badges, and rank scores.
 The contrast makes OPA policy enforcement visible to a non-engineering
 audience in a single glance.
 """
@@ -47,7 +47,7 @@ def _render_column(label: str, role: str, response: SearchResponse | None, error
         st.info("Run a query above to see results.")
         return
 
-    st.caption(f"{response.total} result(s) returned by OPA filter + reranker")
+    st.caption(f"{response.total} result(s) returned by OPA filter + ColBERT ranking")
 
     if response.total == 0:
         st.warning(
@@ -65,7 +65,7 @@ def _render_column(label: str, role: str, response: SearchResponse | None, error
                 unsafe_allow_html=True,
             )
             st.caption(
-                f"Qdrant {item.score:.3f} · Reranker {item.rerank_score:.3f}"
+                f"MaxSim {item.score:.3f} · relative {item.rerank_score:.3f}"
             )
             snippet = (item.content or "").strip()
             if len(snippet) > 240:
@@ -151,8 +151,9 @@ def render(mcp: _MCPClient, analyst_key: str, viewer_key: str) -> None:
             1. **Both roles hit the same vector search** in Qdrant (top_k × 5 oversampling).
             2. **OPA evaluates** `pb.access.allow` on each hit using the role attached to the API key.
                The analyst may read `public`/`internal`/`confidential`; the viewer is limited to `public`.
-            3. **Only allowed hits reach the reranker.** That is why the viewer column can be empty
-               even when Qdrant returned matches — filtering happens *before* reranking, not after.
+            3. **Only allowed hits are returned.** Qdrant ranks the candidates exactly (ColBERT MaxSim);
+               the OPA filter then drops what the role may not read. That is why the viewer column can
+               be empty even when Qdrant returned matches.
             4. **No agent-side role parameter exists.** The role is derived from the API key via
                the `api_keys` table, so a client cannot elevate its own privileges.
             """

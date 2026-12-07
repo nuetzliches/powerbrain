@@ -50,19 +50,10 @@ from content_extraction import (
 # ── Configuration ────────────────────────────────────────────
 QDRANT_URL   = os.getenv("QDRANT_URL",   "http://qdrant:6333")
 OPA_URL      = os.getenv("OPA_URL",       "http://opa:8181")
-RERANKER_URL = os.getenv("RERANKER_URL",  "http://reranker:8082")
-
-# ── Backward-compat fallback ──
-_OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
-
-# ── Embedding provider ──
-EMBEDDING_PROVIDER_URL = os.getenv("EMBEDDING_PROVIDER_URL", _OLLAMA_URL)
-EMBEDDING_MODEL        = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
-EMBEDDING_API_KEY      = os.getenv("EMBEDDING_API_KEY", "")
 
 import sys as _sys
 _sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shared.llm_provider import EmbeddingProvider, CompletionProvider
+from shared.llm_provider import CompletionProvider
 from shared.config import build_postgres_url, read_secret, PG_POOL_MIN, PG_POOL_MAX
 from shared.telemetry import (
     init_telemetry, setup_auto_instrumentation, trace_operation,
@@ -84,12 +75,13 @@ from shared.ingestion_auth import verify_ingestion_auth_configured
 
 POSTGRES_URL = build_postgres_url()
 
-embedding_provider = EmbeddingProvider(
-    base_url=EMBEDDING_PROVIDER_URL, api_key=EMBEDDING_API_KEY
-)
-
-from shared.embedding_cache import EmbeddingCache
-embedding_cache = EmbeddingCache()
+# Embeddings: Sauerkraut multivector (ColBERT + MUVERA) + client-side BM25.
+from shared import multivector, multivector_migration
+multivector_provider = multivector.provider_from_env()
+# Legacy dense collections are migrated in the background on startup;
+# writes are refused (503) until the collections are multivector-ready.
+migration_state = multivector_migration.MigrationState()
+_migration_task: asyncio.Task | None = None
 
 # ── LLM / Layer generation provider ──
 LLM_PROVIDER_URL = os.getenv("LLM_PROVIDER_URL", os.getenv("OLLAMA_URL", "http://pb-ollama:11434"))
@@ -299,9 +291,14 @@ REQUIRED_OPA_POLICIES = [
 
 @app.on_event("startup")
 async def startup():
-    global qdrant, http_client, pg_pool
+    global qdrant, http_client, pg_pool, _migration_task
     qdrant = AsyncQdrantClient(url=QDRANT_URL)
     http_client = httpx.AsyncClient(timeout=60.0)
+    if os.getenv("MULTIVECTOR_MIGRATION_ON_STARTUP", "true").lower() == "true":
+        _migration_task = asyncio.create_task(multivector_migration.ensure_collections(
+            qdrant, multivector_provider, http_client, migration_state))
+    else:
+        migration_state.status = "done"
     try:
         pg_pool = await asyncpg.create_pool(POSTGRES_URL, min_size=PG_POOL_MIN, max_size=PG_POOL_MAX)
         log.info("PostgreSQL pool initialized")
@@ -461,14 +458,10 @@ class PreviewResponse(BaseModel):
 
 # ── Helper Functions ────────────────────────────────────────
 
-async def get_embedding(text: str) -> list[float]:
-    """Generates embedding via the configured provider (OpenAI-compat), with cache."""
-    cached = embedding_cache.get(text, EMBEDDING_MODEL)
-    if cached is not None:
-        return cached
-    vector = await embedding_provider.embed(http_client, text, EMBEDDING_MODEL)
-    embedding_cache.set(text, EMBEDDING_MODEL, vector)
-    return vector
+async def get_embedding(text: str) -> dict:
+    """Named vectors (colbert, muvera, bm25) for one point."""
+    [vec] = await multivector_provider.embed(http_client, [text], "document")
+    return vec.point_vectors()
 
 
 def chunk_text(text: str, max_chars: int = 1000, overlap: int = 200) -> list[str]:
@@ -870,6 +863,12 @@ async def ingest_text_chunks(
     4. Embed + Qdrant upsert
     5. PostgreSQL metadata
     """
+    if not migration_state.ready:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "multivector_migration", "migration": migration_state.to_dict()},
+            headers={"Retry-After": "60"},
+        )
     scanner = get_scanner()
     points = []
     pii_detected = False
@@ -1100,29 +1099,10 @@ async def ingest_text_chunks(
         except Exception as e:
             log.warning(f"Failed to persist quality score: {e}")
 
-    # 4b. Batch embedding (cache-aware)
-    embeddings: list[list[float]] = []
-    uncached_indices: list[int] = []
-    uncached_texts: list[str] = []
-
-    for idx, text in enumerate(processed_texts):
-        cached = embedding_cache.get(text, EMBEDDING_MODEL)
-        if cached is not None:
-            embeddings.append(cached)
-        else:
-            embeddings.append([])  # placeholder
-            uncached_indices.append(idx)
-            uncached_texts.append(text)
-
-    if uncached_texts:
-        batch_results = await embedding_provider.embed_batch(
-            http_client, uncached_texts, EMBEDDING_MODEL
-        )
-        # Track embedding batch size
-        pb_ingestion_embedding_batch.observe(len(uncached_texts)) if pb_ingestion_embedding_batch else None
-        for pos, idx in enumerate(uncached_indices):
-            embeddings[idx] = batch_results[pos]
-            embedding_cache.set(uncached_texts[pos], EMBEDDING_MODEL, batch_results[pos])
+    # 4b. Batch embedding (multivector document encoding + BM25)
+    mv_vectors = await multivector_provider.embed(http_client, processed_texts, "document")
+    embeddings = [v.point_vectors() for v in mv_vectors]
+    pb_ingestion_embedding_batch.observe(len(processed_texts)) if pb_ingestion_embedding_batch else None
 
     # 4c. Build points from batch results
     for idx, (text, emb, meta) in enumerate(zip(processed_texts, embeddings, chunk_metadata)):
@@ -1659,10 +1639,12 @@ async def health():
 
     # Embedding provider
     try:
-        healthy = await embedding_provider.health_check(http_client)
+        healthy = await multivector_provider.health_check(http_client)
         checks["services"]["embedding_provider"] = "ok" if healthy else "error"
     except Exception:
         checks["services"]["embedding_provider"] = "error"
+
+    checks["multivector_migration"] = migration_state.to_dict()
 
     return checks
 

@@ -1,7 +1,6 @@
 """
-In-process TTL cache for embedding vectors.
-
-Sits between callers and EmbeddingProvider.embed(). Key is SHA-256
+In-process TTL cache for embedding vectors (used for multivector query
+encodings in the MCP server). Key is SHA-256
 of "{model}:{text}" — deterministic and avoids storing raw text.
 
 Backend: cachetools.TTLCache. Designed for future swap to Valkey

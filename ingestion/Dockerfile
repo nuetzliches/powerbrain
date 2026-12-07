@@ -18,6 +18,10 @@ COPY ingestion/adapters/office365/requirements.txt office365-requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt -r office365-requirements.txt
 RUN python -m spacy download de_core_news_md
 RUN python -m spacy download en_core_web_lg
+# BM25 vocabulary for the multivector retrieval (shared/multivector.py),
+# baked in so the first search does not download it at runtime.
+ENV FASTEMBED_CACHE_PATH=/opt/fastembed
+RUN python -c "from fastembed import SparseTextEmbedding; SparseTextEmbedding('Qdrant/bm25', cache_dir='/opt/fastembed')"
 
 COPY shared/ /app/shared/
 COPY ingestion/ /app/ingestion/

@@ -56,8 +56,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shared.llm_provider import EmbeddingProvider, CompletionProvider
-from shared.rerank_provider import create_rerank_provider, RerankDocument
+from shared.llm_provider import CompletionProvider
 from shared.config import read_secret, build_postgres_url, PG_POOL_MIN, PG_POOL_MAX
 from shared.opa_client import (
     OpaPolicyMissingError,
@@ -81,11 +80,6 @@ POSTGRES_URL  = build_postgres_url()
 OPA_URL       = os.getenv("OPA_URL",       "http://localhost:8181")
 FORGEJO_URL   = os.getenv("FORGEJO_URL",   "http://forgejo.local:3000")
 FORGEJO_TOKEN = read_secret("FORGEJO_TOKEN")
-RERANKER_URL     = os.getenv("RERANKER_URL",     "http://reranker:8082")
-RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() == "true"
-RERANKER_BACKEND = os.getenv("RERANKER_BACKEND", "powerbrain")
-RERANKER_API_KEY = os.getenv("RERANKER_API_KEY", "")
-RERANKER_MODEL_NAME = os.getenv("RERANKER_MODEL", "")
 INGESTION_URL = os.getenv("INGESTION_URL", "http://ingestion:8081")
 # B-50: defense-in-depth bearer for the ingestion service. Read once
 # at startup (Docker Secret /run/secrets/ingestion_auth_token).
@@ -114,11 +108,6 @@ def _ingestion_headers() -> dict[str, str]:
 # ── Backward-compat fallback ──
 _OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 
-# ── Embedding provider ──
-EMBEDDING_PROVIDER_URL = os.getenv("EMBEDDING_PROVIDER_URL", _OLLAMA_URL)
-EMBEDDING_MODEL        = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
-EMBEDDING_API_KEY      = os.getenv("EMBEDDING_API_KEY", "")
-
 # ── LLM provider (legacy single-pool fallback) ──
 # Kept as the default for SUMMARIZATION_* below so single-endpoint
 # deployments keep working without env changes. The MCP server itself
@@ -144,15 +133,16 @@ SUMMARIZATION_ENABLED      = os.getenv("SUMMARIZATION_ENABLED", "true").lower() 
 # docs/playbook-sales-demo.md → "Tuning the local LLM".
 SUMMARIZATION_TIMEOUT      = float(os.getenv("SUMMARIZATION_TIMEOUT", "15"))
 
-embedding_provider     = EmbeddingProvider(base_url=EMBEDDING_PROVIDER_URL, api_key=EMBEDDING_API_KEY)
 summarization_provider = CompletionProvider(base_url=SUMMARIZATION_PROVIDER_URL, api_key=SUMMARIZATION_API_KEY)
-_rerank_provider   = create_rerank_provider(
-    backend=RERANKER_BACKEND, base_url=RERANKER_URL,
-    api_key=RERANKER_API_KEY, model=RERANKER_MODEL_NAME,
-)
 
+# Retrieval: sauerkraut multivector embedding (EMBEDDING_PROVIDER_URL,
+# /v1/embeddings/multivector), BM25 + MUVERA candidates and exact ColBERT
+# MaxSim scoring in Qdrant. There is no separate reranker model.
+from shared import multivector
 from shared.embedding_cache import EmbeddingCache
-embedding_cache = EmbeddingCache()
+multivector_provider = multivector.provider_from_env()
+multivector_query_cache = EmbeddingCache(
+    maxsize=int(os.getenv("MULTIVECTOR_QUERY_CACHE_SIZE", "256")))
 
 # B104 accepted: the service runs in a container and has to bind the container's
 # own interfaces to be reachable on pb-net; what is exposed to the host is
@@ -270,10 +260,6 @@ mcp_search_results_count = Histogram(
     "Number of search results after reranking",
     ["collection"],
     buckets=[0, 1, 3, 5, 10, 20, 50],
-)
-mcp_rerank_fallback_total = Counter(
-    "pb_mcp_rerank_fallback_total",
-    "Number of reranker fallbacks (unreachable)",
 )
 mcp_feedback_avg_rating = Gauge(
     "pb_feedback_avg_rating",
@@ -507,22 +493,67 @@ class ApiKeyVerifier(TokenVerifier):
 
 
 # ── Hilfsfunktionen ──
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=2, min=2, max=8),
-    retry=retry_if_exception_type((httpx.ConnectError, httpx.TimeoutException)),
-    reraise=True,
-    before_sleep=lambda rs: log.warning(f"Embed retry #{rs.attempt_number} after error: {rs.outcome.exception()}"),
-)
-async def embed_text(text: str) -> list[float]:
+async def embed_query_multivector(text: str) -> multivector.MultiVector:
     with trace_operation(tracer, "embedding", "mcp-server",
-                         model=EMBEDDING_MODEL, text_length=len(text)):
-        cached = embedding_cache.get(text, EMBEDDING_MODEL)
+                         model=multivector.MODEL, text_length=len(text)):
+        cached = multivector_query_cache.get(text, multivector.MODEL)
         if cached is not None:
             return cached
-        vector = await embedding_provider.embed(http, text, EMBEDDING_MODEL)
-        embedding_cache.set(text, EMBEDDING_MODEL, vector)
+        [vector] = await multivector_provider.embed(http, [text], "query")
+        multivector_query_cache.set(text, multivector.MODEL, vector)
         return vector
+
+
+class SearchIndexMigrating(RuntimeError):
+    """The collection still has the legacy dense layout (ingestion migrates it on startup)."""
+
+
+async def vector_search(collection: str, query: str, query_filter, limit: int) -> list:
+    """Candidate points: BM25 + MUVERA prefetch, exact ColBERT MaxSim in Qdrant."""
+    query_vector = await embed_query_multivector(query)
+    with trace_operation(tracer, "vector_search", "mcp-server",
+                         collection=collection, top_k=limit):
+        try:
+            return await multivector.search(qdrant, collection, query_vector, query_filter, limit)
+        except Exception as e:
+            if "colbert" in str(e) or "vector name" in str(e).lower():
+                raise SearchIndexMigrating(
+                    f"search index '{collection}' is being migrated to the multivector "
+                    "format by the ingestion service; retry later") from e
+            raise
+
+
+def _search_limit(top_k: int) -> int:
+    """Oversample before the OPA filter, which drops hits after ranking."""
+    return top_k * OVERSAMPLE_FACTOR
+
+
+def rank_results(documents: list[dict], top_n: int,
+                 rerank_options: dict | None = None) -> list[dict]:
+    """Final ordering for MaxSim hits (already exactly scored by Qdrant).
+
+    MaxSim is an unbounded sum over query tokens, so ``rerank_score`` is the
+    score relative to the best hit (0..1). The metadata boosts of
+    ``rerank_options`` then keep their meaning (a boost of 0.1 = 10 % of the
+    best hit's score).
+    """
+    if not documents:
+        return []
+    best = max((d.get("score") or 0.0) for d in documents) or 1.0
+    docs = [
+        {"id": d["id"], "content": d["content"], "score": d.get("score", 0.0),
+         "rerank_score": (d.get("score") or 0.0) / best, "rank": 0,
+         "metadata": d.get("metadata", {})}
+        for d in documents
+    ]
+    if rerank_options:
+        _apply_heuristic_boosts(docs, rerank_options)
+    docs.sort(key=lambda r: r["rerank_score"], reverse=True)
+    docs = docs[:top_n]
+    for i, doc in enumerate(docs):
+        doc["rank"] = i + 1
+        doc["rerank_score"] = round(doc["rerank_score"], 4)
+    return docs
 
 
 async def summarize_text(
@@ -605,11 +636,8 @@ async def check_opa_summarization_policy(
     }
 
 
-def _apply_heuristic_boosts(
-    results: list[RerankDocument],
-    options: dict,
-) -> list[RerankDocument]:
-    """Apply metadata-based score adjustments after cross-encoder reranking."""
+def _apply_heuristic_boosts(results: list[dict], options: dict) -> list[dict]:
+    """Add metadata-based bonuses to ``rerank_score`` (relative MaxSim)."""
     match_project = options.get("match_project", "")
     match_author = options.get("match_author", "")
     match_files = set(options.get("match_files", []))
@@ -619,7 +647,7 @@ def _apply_heuristic_boosts(
     boost_corrections = float(options.get("boost_corrections", 0.0))
 
     for doc in results:
-        meta = doc.metadata
+        meta = doc.get("metadata") or {}
         bonus = 0.0
         if match_project and meta.get("project") == match_project:
             bonus += boost_project
@@ -632,37 +660,8 @@ def _apply_heuristic_boosts(
                 bonus += boost_files * overlap_ratio
         if boost_corrections and meta.get("isCorrection"):
             bonus += boost_corrections
-        doc.rerank_score += bonus
+        doc["rerank_score"] += bonus
     return results
-
-
-async def rerank_results(query: str, documents: list[dict], top_n: int,
-                         rerank_options: dict | None = None) -> list[dict]:
-    if not RERANKER_ENABLED or not documents:
-        return documents[:top_n]
-
-    with trace_operation(tracer, "reranking", "mcp-server",
-                         input_count=len(documents), top_n=top_n):
-        try:
-            docs = [
-                RerankDocument(
-                    id=d["id"],
-                    content=d.get("metadata", {}).get("rerank_content") or d["content"],
-                    score=d.get("score", 0.0), metadata=d.get("metadata", {}),
-                )
-                for d in documents
-            ]
-            results = await _rerank_provider.rerank(http, query, docs, top_n)
-            if rerank_options:
-                results = _apply_heuristic_boosts(results, rerank_options)
-                results.sort(key=lambda r: r.rerank_score, reverse=True)
-                for i, r in enumerate(results):
-                    r.rank = i + 1
-            return [r.to_dict() for r in results]
-        except Exception as e:
-            log.warning(f"Reranker not reachable, using original order: {e}")
-            mcp_rerank_fallback_total.inc()
-            return documents[:top_n]
 
 
 @retry(
@@ -1351,12 +1350,12 @@ async def list_tools(
                     },
                     "rerank_query": {
                         "type": "string",
-                        "description": "Enriched query text used only for reranking, not for embedding. "
-                                       "If omitted, the regular 'query' is used for both.",
+                        "description": "Deprecated, ignored. Kept so existing clients do not break: "
+                                       "ColBERT MaxSim scores hits against 'query' directly.",
                     },
                     "rerank_options": {
                         "type": "object",
-                        "description": "Heuristic boost config for post-rerank score adjustment.",
+                        "description": "Metadata boosts added to rerank_score (MaxSim relative to the best hit, 0..1).",
                         "properties": {
                             "boost_same_project": {"type": "number", "default": 0},
                             "boost_same_author":  {"type": "number", "default": 0},
@@ -2149,20 +2148,11 @@ async def _dispatch(name: str, arguments: dict[str, Any],
         purpose    = arguments.get("purpose", "")
 
         layer = arguments.get("layer")
-        vector = await embed_text(query)
-
         qdrant_filter = _build_qdrant_filter(filters, layer)
-        oversample_k  = top_k * OVERSAMPLE_FACTOR if RERANKER_ENABLED else top_k
-
-        with trace_operation(tracer, "vector_search", "mcp-server",
-                             collection=collection, top_k=oversample_k):
-            results = await qdrant.query_points(
-                collection_name=collection, query=vector,
-                query_filter=qdrant_filter, limit=oversample_k, with_payload=True,
-            )
+        points = await vector_search(collection, query, qdrant_filter, _search_limit(top_k))
 
         allowed_hits = await filter_by_policy(
-            results.points, agent_id, agent_role, collection,
+            points, agent_id, agent_role, collection,
         )
         filtered = [
             {
@@ -2174,10 +2164,10 @@ async def _dispatch(name: str, arguments: dict[str, Any],
             for hit in allowed_hits
         ]
 
-        rerank_q = arguments.get("rerank_query") or query
-        rerank_opts = arguments.get("rerank_options")
-        reranked = await rerank_results(rerank_q, filtered, top_n=top_k,
-                                        rerank_options=rerank_opts)
+        # rerank_query is accepted for compatibility but not used: ColBERT
+        # MaxSim already scored the hits against the query.
+        reranked = rank_results(filtered, top_n=top_k,
+                                rerank_options=arguments.get("rerank_options"))
         mcp_search_results_count.labels(collection=collection).observe(len(reranked))
 
         # B-31: redact PII-sensitive metadata fields based on purpose policy
@@ -2240,7 +2230,7 @@ async def _dispatch(name: str, arguments: dict[str, Any],
                             )
 
         await log_access(agent_id, agent_role, "search", collection, "search", "allow", {
-            "query": arguments["query"], "qdrant_results": len(results.points),
+            "query": arguments["query"], "qdrant_results": len(points),
             "after_policy": len(filtered), "after_rerank": len(reranked),
             "vault_access_requested": pii_token is not None,
         })
@@ -2519,7 +2509,6 @@ async def _dispatch(name: str, arguments: dict[str, Any],
         query  = arguments["query"]
         top_k  = arguments.get("top_k", 5)
         layer  = arguments.get("layer")
-        vector = await embed_text(query)
 
         code_filters = {}
         if arguments.get("repo"):
@@ -2528,12 +2517,7 @@ async def _dispatch(name: str, arguments: dict[str, Any],
             code_filters["language"] = arguments["language"]
 
         qdrant_filter = _build_qdrant_filter(code_filters or None, layer)
-        oversample_k  = top_k * OVERSAMPLE_FACTOR if RERANKER_ENABLED else top_k
-
-        results = await qdrant.query_points(
-            collection_name="pb_code", query=vector,
-            query_filter=qdrant_filter, limit=oversample_k, with_payload=True,
-        )
+        points = await vector_search("pb_code", query, qdrant_filter, _search_limit(top_k))
 
         async def _check_code(hit):
             classification = hit.payload.get("classification", "internal")
@@ -2544,7 +2528,7 @@ async def _dispatch(name: str, arguments: dict[str, Any],
                 return hit
             return None
 
-        checked_hits = await asyncio.gather(*[_check_code(h) for h in results.points])
+        checked_hits = await asyncio.gather(*[_check_code(h) for h in points])
         allowed_hits = [h for h in checked_hits if h is not None]
         code_results = [
             {
@@ -2556,7 +2540,7 @@ async def _dispatch(name: str, arguments: dict[str, Any],
             for hit in allowed_hits
         ]
 
-        reranked = await rerank_results(query, code_results, top_n=top_k)
+        reranked = rank_results(code_results, top_n=top_k)
 
         # B-31: redact PII-sensitive metadata fields
         if PII_METADATA_FIELDS:
@@ -2567,7 +2551,7 @@ async def _dispatch(name: str, arguments: dict[str, Any],
                         item["metadata"], purpose)
 
         await log_access(agent_id, agent_role, "code", "pb_code", "search", "allow", {
-            "query": query, "qdrant_results": len(results.points),
+            "query": query, "qdrant_results": len(points),
             "after_policy": len(code_results), "after_rerank": len(reranked),
         })
 
@@ -3877,21 +3861,6 @@ async def _check_pii_scanner() -> dict:
                 "severity": "high", "risk": "R-02", "detail": str(e)[:200]}
 
 
-async def _check_reranker_available() -> dict:
-    """R-04: Reranker availability (medium — graceful fallback exists)."""
-    if not RERANKER_ENABLED:
-        return {"name": "reranker_available", "value": "disabled",
-                "severity": "info", "risk": "R-04"}
-    try:
-        resp = await http.get(f"{RERANKER_URL}/health", timeout=2.0)
-        resp.raise_for_status()
-        return {"name": "reranker_available", "value": True, "severity": "ok",
-                "risk": "R-04"}
-    except Exception as e:
-        return {"name": "reranker_available", "value": False,
-                "severity": "medium", "risk": "R-04", "detail": str(e)[:200]}
-
-
 HEALTH_CHAIN_TAIL_ROWS = int(os.getenv("HEALTH_CHAIN_TAIL_ROWS", "1000"))
 
 
@@ -3973,7 +3942,6 @@ async def _build_risk_health_payload() -> dict:
     indicators = await asyncio.gather(
         _check_opa_reachable(),
         _check_pii_scanner(),
-        _check_reranker_available(),
         _check_audit_chain(),
         _check_feedback_score(),
         _check_circuit_breaker_indicator(),
@@ -4165,8 +4133,11 @@ async def _build_transparency_payload() -> dict:
     )
     models = {
         "embedding": {
-            "name":        EMBEDDING_MODEL,
-            "provider_url": EMBEDDING_PROVIDER_URL,
+            "name":         multivector_provider.model,
+            "provider_url": multivector_provider.base_url,
+            "profile":      multivector.PROFILE_ID,
+            "revision":     multivector.REVISION,
+            "scoring":      "bm25+muvera candidates, colbert maxsim",
         },
         "llm": {
             # mcp-server consumes an LLM only for summarization. Field
@@ -4176,11 +4147,6 @@ async def _build_transparency_payload() -> dict:
             "provider_url": SUMMARIZATION_PROVIDER_URL,
             "purpose":     "summarization",
             "pool_split":  summarization_split,
-        },
-        "reranker": {
-            "backend":     RERANKER_BACKEND,
-            "model":       RERANKER_MODEL_NAME or None,
-            "enabled":     RERANKER_ENABLED,
         },
     }
 
@@ -4456,12 +4422,7 @@ if __name__ == "__main__":
                 "cache_hit_ratio": _opa_cache_hit_ratio(),
             },
             "search": {"results_avg": {}},
-            "reranker": {
-                "fallbacks_total": snap["raw_metrics"].get(
-                    "pb_mcp_rerank_fallback_total", 0
-                ),
-            },
-            "embedding_cache": embedding_cache.stats(),
+            "query_cache": multivector_query_cache.stats(),
             "feedback": {
                 "avg_rating_24h": snap["raw_metrics"].get("pb_feedback_avg_rating", 0),
             },

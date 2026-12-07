@@ -16,7 +16,6 @@ testpaths = [
     "shared/tests",
     "mcp-server/tests",
     "ingestion/tests",
-    "reranker/tests",
     "evaluation/tests",
     "pb-proxy/tests",
     "worker/tests",
@@ -29,7 +28,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["shared", "mcp-server", "ingestion", "reranker", "pb-proxy", "worker"]
+source = ["shared", "mcp-server", "ingestion", "pb-proxy", "worker"]
 omit = ["*/tests/*", "*/__main__.py"]
 
 [tool.coverage.report]

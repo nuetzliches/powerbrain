@@ -5,14 +5,14 @@
 - **Separation of Concerns**: Each component has exactly one responsibility
 - **MCP-First**: The MCP server is the sole access point for agents
 - **GitOps for Rules**: Business rules as Rego code in any Git repository, versioned and reviewable
-- **Local Embeddings**: Any OpenAI-compatible provider (Ollama, vLLM, TEI), no data leaves the infrastructure
-- **Graceful Degradation**: Every optional service (reranker) can fail without blocking the system
+- **Multivector Embeddings**: One external multivector endpoint (`EMBEDDING_PROVIDER_URL`) is a hard dependency for ingest and search; it receives pseudonymized chunk text and queries
+- **Graceful Degradation**: Optional services (LLM summarization, PII verifier) can fail without blocking the system
 
 ## 2. Components
 
 ### 2.1 Qdrant (Vector Database)
 
-Three collections, each with 768 dimensions (nomic-embed-text):
+Three collections, created by the ingestion service on startup. `pb_general`, `pb_code` and `pb_rules` are aliases pointing at `<name>_mv1`. Each point carries named vectors `muvera` (10240d, DOT, on_disk), `colbert` (128d token multivector, MAX_SIM, HNSW off) and the sparse vector `bm25` (IDF):
 
 | Collection | Content | Payload Fields |
 |---|---|---|
@@ -50,39 +50,25 @@ The graph complements vector search with structured relationships. An agent can 
 
 MCP tools: `graph_query` (read, traverse, find paths) and `graph_mutate` (create nodes/relationships, developer/admin only).
 
-### 2.5 Reranker (Configurable Backend)
+### 2.5 Ranking (ColBERT MaxSim — no reranker)
 
-Evaluates query-document pairs for relevance. Significantly more accurate than cosine similarity, but slower — therefore used as a second stage after Qdrant oversampling.
+The separate reranker service (cross-encoder, `RERANKER_BACKEND`, `shared/rerank_provider.py`) has been removed. Ranking now happens inside Qdrant: BM25 + MUVERA prefetch selects candidates (`MULTIVECTOR_CANDIDATES`, default 200), then the candidates are ranked by exact ColBERT MaxSim over the stored token vectors. See §2.6 and [technology-decisions.md T-7](technology-decisions.md#t-7-multivector-retrieval-replaces-dense-embeddings--cross-encoder-reranker).
 
-The reranker backend is configurable via `RERANKER_BACKEND` (default: `powerbrain`):
-
-| Backend | Service | API Format | Use Case |
-|---|---|---|---|
-| `powerbrain` | Built-in Cross-Encoder (`reranker/service.py`) | Powerbrain `/rerank` | Default, self-hosted, GDPR-safe |
-| `tei` | HuggingFace Text Embeddings Inference | TEI `/v1/rerank` (`texts[]`) | GPU-accelerated, self-hosted |
-| `infinity` | Infinity (`michaelf34/infinity`) | Infinity `/v1/rerank` (`documents[]`) | Self-hosted, Cohere-style schema |
-| `cohere` | Cohere Rerank API v2 | Cohere `/v2/rerank` | Best quality, external SaaS |
-
-**Abstraction:** `shared/rerank_provider.py` implements a strategy pattern with format translation per backend. The MCP server calls `_rerank_provider.rerank()` without knowing which backend is active. Each provider handles request/response mapping (e.g., TEI uses a flat `texts[]` array + bare-array response, while Infinity and Cohere use `documents[]` + a `{results: [{index, relevance_score}]}` envelope — Infinity on `/v1/rerank`, Cohere on `/v2/rerank`).
-
-**Built-in model options** (when `RERANKER_BACKEND=powerbrain`):
-- `cross-encoder/ms-marco-MiniLM-L-6-v2` (default, fast)
-- `BAAI/bge-reranker-v2-m3` (multilingual, for DE+EN)
-
-**GDPR note:** External backends (`cohere`, remote `tei`) send document content outside your infrastructure. Ensure compliance with data processing agreements. See `docs/gdpr-external-ai-services.md`.
+MaxSim is an unbounded sum, so results carry two scores: `score` (raw MaxSim) and `rerank_score` (MaxSim relative to the best hit of the same search, 0..1). The heuristic `rerank_options` boosts (`boost_same_project`, `boost_same_author`, `boost_file_overlap`, `boost_corrections`) are added to `rerank_score` (0.1 = 10 % of the best hit). The `rerank_query` parameter is accepted but ignored.
 
 ### 2.6 Embedding & LLM Provider
 
-Any OpenAI-compatible endpoint for embeddings and summarization. Configured via `EMBEDDING_PROVIDER_URL` and `LLM_PROVIDER_URL`. Options:
+**Embeddings** (`shared/multivector.py`): `POST {EMBEDDING_PROVIDER_URL}/v1/embeddings/multivector`, model `nutsai-sauerkraut-colbert-115m`, profile `sauerkraut-128-v1` — 128-dim ColBERT token vectors (documents ≤512 tokens, queries fixed 32 tokens) + a 10240-dim MUVERA vector. BM25 sparse vectors are computed client-side (fastembed `Qdrant/bm25`, German; baked into the mcp-server and ingestion images). Required, no local fallback — Ollama cannot serve this endpoint. Optional: `EMBEDDING_API_KEY`, `MULTIVECTOR_CANDIDATES` (200), `MULTIVECTOR_QUERY_CACHE_SIZE` (256, mcp-server), `MULTIVECTOR_MIGRATION_ON_STARTUP` (true, ingestion).
+
+**LLM** (summarization, L0/L1 layers): any OpenAI-compatible endpoint via `LLM_PROVIDER_URL`. Options:
 
 | Provider | Use Case | Profile |
 |---|---|---|
 | Ollama (default) | Local CPU inference | `--profile local-llm` |
 | vLLM | GPU-accelerated, production | `--profile gpu` |
-| HuggingFace TEI | GPU embeddings | `--profile gpu` |
 | Any OpenAI-compatible | External or custom | Set provider URL |
 
-Default model: `nomic-embed-text` (768d). For higher accuracy: `mxbai-embed-large` (1024d) — requires adjustment of the Qdrant collection dimension.
+Legacy dense (768d) collections are migrated on ingestion startup — see [deployment.md](deployment.md#upgrading-a-deployment-with-dense-768d-collections).
 
 **Decoupled summarization pool.** The MCP server consumes an LLM only
 for in-pipeline summarisation; the pb-proxy agent loop runs on its own
@@ -164,11 +150,12 @@ extracted text is below `OCR_FALLBACK_MIN_CHARS` (default 50).
 ## 3. Search Pipeline
 
 ```
-Query → Embedding (configurable provider) → Qdrant (top_k × 5)
-  → OPA Policy Filter → Reranker (configurable backend) → Top-K Results
+Query → ColBERT + MUVERA (multivector endpoint) + BM25 (local)
+  → Qdrant: BM25 + MUVERA prefetch (≥200) → exact ColBERT MaxSim (top_k × 5)
+  → OPA Policy Filter → optional metadata boosts → Top-K Results
 ```
 
-Oversampling factor: 5. With top_k=10, Qdrant fetches 50 results, OPA filters to e.g. 35, the reranker selects the 10 most relevant.
+Oversampling factor: 5. With top_k=10, Qdrant returns the 50 best MaxSim hits, OPA filters to e.g. 35, and the 10 highest (after optional `rerank_options` boosts) are returned. There is no separate reranker; while a dense → multivector migration runs, `search_knowledge` returns an error asking to retry later.
 
 ## 4. Privacy
 
@@ -278,7 +265,7 @@ worst-case finding after review, not the initial state.
 ## 5. Scaling
 
 - MCP server + ingestion: Stateless, horizontally scalable (Docker replicas)
-- Reranker: Stateless, CPU-intensive — independently scalable from the MCP server
+- Embedding endpoint (`EMBEDDING_PROVIDER_URL`): external, scaled independently; ColBERT MaxSim ranking runs inside Qdrant
 - Qdrant: Native clustering with sharding + replication
 - PostgreSQL: PgBouncer for connection pooling, Citus for horizontal sharding
 - OPA: In-memory policy evaluation, bundle caching
@@ -289,7 +276,7 @@ Goal: measurable retrieval quality. Agents rate results → poorly performing qu
 
 ### 6.1 Database Schema (`004_evaluation.sql`)
 
-- **`search_feedback`** — Rating 1–5 per query, including which result IDs were helpful/irrelevant, rerank scores at the time of feedback
+- **`search_feedback`** — Rating 1–5 per query, including which result IDs were helpful/irrelevant, rank scores (`rerank_score`, relative MaxSim) at the time of feedback
 - **`eval_test_set`** — Ground-truth queries with `expected_ids` and `expected_keywords` for offline evaluation
 - **`eval_runs`** — Stored evaluation runs with precision, recall, MRR, latency, and per-query details
 
@@ -306,7 +293,7 @@ In the MCP server `search_knowledge`: every search request checks whether the qu
 
 Standalone script (cronjob, e.g. weekly):
 1. Reads `eval_test_set` from PostgreSQL
-2. Executes each query directly against Qdrant + reranker
+2. Executes each query through the same pipeline as `search_knowledge` (multivector encoding → BM25 + MUVERA prefetch → ColBERT MaxSim in Qdrant → OPA filter)
 3. Calculates per query: Precision@K, Recall@K, MRR, keyword coverage, latency
 4. Aggregates and stores in `eval_runs`
 5. Compares with the last run → regression alert for >10% degradation
@@ -367,20 +354,13 @@ python ingestion/snapshot_service.py --name my-snap  # create named snapshot
 - `pb_mcp_request_duration_seconds{tool}` — Latency histogram per tool
 - `pb_mcp_policy_decisions_total{result}` — OPA allow/deny counter
 - `pb_mcp_search_results_count{collection}` — Histogram of result counts
-- `pb_mcp_rerank_fallback_total` — Fallbacks when reranker is unreachable
 - `pb_feedback_avg_rating` — Gauge: current feedback average (last 24h)
-
-**Reranker** (`reranker:8082/metrics`):
-- `pb_reranker_requests_total{status}`
-- `pb_reranker_duration_seconds` — Histogram
-- `pb_reranker_batch_size` — Histogram of batch sizes
-- `pb_reranker_model_load_seconds` — Model load time at startup
 
 ### 8.3 Grafana Dashboards
 
 Three preconfigured dashboards in `monitoring/grafana-dashboards/`:
 1. **KB Overview** — Requests/min, latency p50/p95/p99, error rate, policy decisions
-2. **Search Quality** — Reranker usage, fallback rate, search result histograms
+2. **Search Quality** — Feedback rating, search result histograms
 3. **Infrastructure** — Service health, PG connections, tool volume
 
 ### 8.4 Alerting (`monitoring/alerting_rules.yml`)
@@ -389,20 +369,18 @@ Three preconfigured dashboards in `monitoring/grafana-dashboards/`:
 |---|---|---|
 | HighErrorRate | Error rate > 5% for 5min | warning |
 | HighSearchLatency | search p95 > 2s for 10min | warning |
-| RerankerDown | `up{job="reranker"} == 0` for 2min | critical |
 | LowSearchQuality | `pb_feedback_avg_rating < 2.5` for 1h | warning |
 | QdrantDown / PostgresDown | Targets unreachable for 2min | critical |
-| HighRerankerFallbackRate | Fallback rate > 10% for 5min | warning |
 
 ### 8.5 OpenTelemetry Tracing
 
-Optional via `OTEL_ENABLED=true` in the MCP server. Traces are sent via OTLP gRPC to Grafana Tempo (`http://tempo:4317`). Every MCP tool call creates a span, with child spans for OPA, Qdrant, reranker, and embedding.
+Optional via `OTEL_ENABLED=true` in the MCP server. Traces are sent via OTLP gRPC to Grafana Tempo (`http://tempo:4317`). Every MCP tool call creates a span, with child spans for OPA, Qdrant, and embedding.
 
 ---
 
 ## 9. Roadmap
 
-1. ✅ Reranking (Cross-Encoder, configurable backend via `shared/rerank_provider.py`)
+1. ✅ Reranking (Cross-Encoder via `shared/rerank_provider.py`) — superseded: removed in favour of multivector retrieval with ColBERT MaxSim in Qdrant (see §2.5)
 2. ✅ Knowledge Graph (Apache AGE as PG extension)
 3. ✅ Evaluation + Feedback Loop (`evaluation/run_eval.py`, MCP tools `submit_feedback`/`get_eval_stats`)
 4. ✅ Knowledge Versioning (`ingestion/snapshot_service.py`, MCP tools `create_snapshot`/`list_snapshots`)

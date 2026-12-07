@@ -4,7 +4,10 @@
 #  Sets up a local Powerbrain instance from scratch.
 #
 #  Usage:
-#    ./scripts/quickstart.sh                 # default: local-llm + local-reranker, no seed
+#    ./scripts/quickstart.sh                 # default: local-llm, no seed
+#
+#  Requires EMBEDDING_PROVIDER_URL (+ EMBEDDING_API_KEY) in .env: an endpoint
+#  serving POST /v1/embeddings/multivector (profile sauerkraut-128-v1).
 #    ./scripts/quickstart.sh --seed          # + seed base testdata
 #    ./scripts/quickstart.sh --demo          # + seed + PII fixtures + graph + demo UI
 #
@@ -50,6 +53,12 @@ if [ ! -f .env ]; then
     info "PG_PASSWORD will be provided via secrets/pg_password.txt (Docker Secrets)."
 fi
 
+if ! grep -Eq '^EMBEDDING_PROVIDER_URL=.+' .env; then
+    error "EMBEDDING_PROVIDER_URL is not set in .env. Powerbrain embeds with the
+    multivector endpoint (POST /v1/embeddings/multivector); set its base URL and
+    EMBEDDING_API_KEY, then run this script again."
+fi
+
 # ── Secrets directory ───────────────────────────────────────
 mkdir -p secrets
 
@@ -86,7 +95,7 @@ if [ ! -f secrets/ingestion_auth_token.txt ]; then
 fi
 
 # ── Start services ──────────────────────────────────────────
-compose_profiles=(--profile local-llm --profile local-reranker)
+compose_profiles=(--profile local-llm)
 if [ "$enable_seed" = "1" ]; then
     compose_profiles+=(--profile seed)
 fi
@@ -117,7 +126,6 @@ wait_for() {
 wait_for "PostgreSQL"  "http://localhost:8080/health" 60  # mcp-server depends on PG
 wait_for "Qdrant"      "http://localhost:6333/healthz"
 wait_for "OPA"         "http://localhost:8181/health"
-wait_for "Reranker"    "http://localhost:8082/health"
 
 # pb-proxy needs an api_keys row for its internal token. Register it
 # now (idempotent) so the proxy's lifespan tool-refresh can reach
@@ -127,10 +135,6 @@ if [ "$enable_demo" = "1" ]; then
         warn "Could not register pb-proxy service token. Tab D will not work."
     }
 fi
-
-# ── Pull embedding model ────────────────────────────────────
-info "Pulling embedding model (nomic-embed-text) ..."
-docker exec pb-ollama ollama pull nomic-embed-text
 
 # ── Pull summarization model (for the --demo profile) ──────
 # The summarization pipeline (pb.summarization policy) only fires when a
@@ -145,20 +149,8 @@ if [ "$enable_demo" = "1" ]; then
     }
 fi
 
-# ── Create Qdrant collections ──────────────────────────────
-info "Creating Qdrant collections ..."
-for col in pb_general pb_code pb_rules; do
-    status=$(curl -sf -o /dev/null -w "%{http_code}" \
-        "http://localhost:6333/collections/$col")
-    if [ "$status" = "200" ]; then
-        info "  $col already exists, skipping."
-    else
-        curl -sf -X PUT "http://localhost:6333/collections/$col" \
-            -H 'Content-Type: application/json' \
-            -d '{"vectors":{"size":768,"distance":"Cosine"}}' >/dev/null
-        info "  $col created."
-    fi
-done
+# Qdrant collections (multivector layout, aliases pb_general/pb_code/pb_rules)
+# are created by the ingestion service on startup.
 
 # ── Seed demo data (optional) ───────────────────────────────
 if [ "$enable_seed" = "1" ] && [ "${SKIP_SEED:-}" != "1" ]; then
@@ -200,7 +192,6 @@ check_service() {
 check_service "MCP Server"  "http://localhost:8080/health"
 check_service "Qdrant"      "http://localhost:6333/healthz"
 check_service "OPA"         "http://localhost:8181/health"
-check_service "Reranker"    "http://localhost:8082/health"
 check_service "Ollama"      "http://localhost:11434/api/tags"
 
 echo ""

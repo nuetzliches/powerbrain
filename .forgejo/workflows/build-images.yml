@@ -82,13 +82,6 @@ jobs:
           fi
 
           cd "${DEPLOY_DIR}"
-          # NOTE: `reranker` is profile-gated (`profiles: ["local-reranker"]`)
-          # in docker-compose.yml. Naming it explicitly here would override
-          # the profile gate and force-start it, even on deployments that
-          # use a remote reranker (RERANKER_URL pointing at an external
-          # endpoint). Operators who want the local reranker should bring
-          # it up separately with `docker compose --profile local-reranker
-          # up -d reranker`.
           docker compose pull mcp-server ingestion pb-proxy pb-worker
           docker compose up -d mcp-server ingestion pb-proxy pb-worker
 

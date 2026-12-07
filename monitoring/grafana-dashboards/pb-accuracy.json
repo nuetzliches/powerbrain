@@ -96,12 +96,12 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Avg Reranker Score (24h)",
+      "title": "Avg Rank Score (rel. MaxSim) (24h)",
       "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
       "targets": [{
         "datasource": "Prometheus",
         "expr": "avg(pb_accuracy_rerank_score{window=\"24h\"})",
-        "legendFormat": "rerank score"
+        "legendFormat": "rank score"
       }],
       "fieldConfig": {
         "defaults": {
@@ -154,7 +154,7 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "Reranker Score per Collection (24h)",
+      "title": "Rank Score (rel. MaxSim) per Collection (24h)",
       "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
       "targets": [{
         "datasource": "Prometheus",

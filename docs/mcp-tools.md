@@ -5,7 +5,7 @@ Powerbrain exposes 28 tools via the Model Context Protocol. All tools require au
 ## Search & Retrieval
 
 ### `search_knowledge`
-Semantic search over the knowledge base with 3-stage pipeline (Qdrant oversampling, OPA filtering, Cross-Encoder reranking).
+Semantic search over the knowledge base with 3-stage pipeline (Qdrant hybrid retrieval: BM25 + MUVERA candidates ranked by exact ColBERT MaxSim with 5x oversampling; OPA filtering; top-k with optional metadata boosts). There is no separate reranker model.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -16,12 +16,12 @@ Semantic search over the knowledge base with 3-stage pipeline (Qdrant oversampli
 | `layer` | string | no | all | Context layer: `L0` (abstract), `L1` (overview), `L2` (full) |
 | `summarize` | boolean | no | false | Request LLM summary of results |
 | `summary_detail` | string | no | `standard` | `brief`, `standard`, or `detailed` |
-| `rerank_query` | string | no | — | Alternative query text used only for reranking |
+| `rerank_query` | string | no | — | Accepted but ignored (kept for client compatibility; there is no separate reranking step) |
 | `rerank_options` | object | no | — | Heuristic boost config (see below) |
 | `pii_access_token` | object | no | — | HMAC-signed token for vault PII access |
 | `purpose` | string | no | — | Purpose for PII access (required with token) |
 
-**Rerank options:** `boost_same_project` (number), `boost_same_author` (number), `match_project` (string), `match_author` (string), `boost_file_overlap` (number), `match_files` (string[]), `boost_corrections` (number).
+**Rerank options:** `boost_same_project` (number), `boost_same_author` (number), `match_project` (string), `match_author` (string), `boost_file_overlap` (number), `match_files` (string[]), `boost_corrections` (number). Boosts are added to `rerank_score`, which is the ColBERT MaxSim score relative to the best hit of the same search (0..1) — a boost of 0.1 equals 10 % of the best hit. `score` is the raw MaxSim sum.
 
 **Access:** All authenticated roles. Results filtered by OPA based on role + classification.
 
@@ -222,7 +222,7 @@ Rate search result quality for the feedback loop.
 | `irrelevant_ids` | string[] | no | — | IDs of unhelpful results |
 | `comment` | string | no | — | Free-text comment |
 | `collection` | string | no | — | Collection searched |
-| `rerank_scores` | object | no | — | Reranker scores for analysis |
+| `rerank_scores` | object | no | — | Per-result `rerank_score` values (relative MaxSim) for analysis |
 
 **Access:** All authenticated roles.
 

@@ -16,7 +16,6 @@ from server import (
     _check_feedback_score,
     _check_opa_reachable,
     _check_pii_scanner,
-    _check_reranker_available,
     _worst_severity,
 )
 
@@ -99,28 +98,7 @@ class TestPiiScanner:
         assert result["severity"] == "high"
 
 
-class TestRerankerAvailable:
-    async def test_disabled_is_info(self, _patch_globals, monkeypatch):
-        monkeypatch.setattr(server, "RERANKER_ENABLED", False)
-        result = await _check_reranker_available()
-        assert result["value"] == "disabled"
-        assert result["severity"] == "info"
 
-    async def test_available(self, _patch_globals, monkeypatch):
-        mock_http, _ = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", True)
-        mock_http.get.return_value = _ok_response()
-        result = await _check_reranker_available()
-        assert result["value"] is True
-        assert result["severity"] == "ok"
-
-    async def test_unavailable_is_medium(self, _patch_globals, monkeypatch):
-        mock_http, _ = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", True)
-        mock_http.get.side_effect = Exception("down")
-        result = await _check_reranker_available()
-        assert result["value"] is False
-        assert result["severity"] == "medium"
 
 
 class TestAuditChain:
@@ -179,7 +157,6 @@ class TestFeedbackScore:
 class TestBuildRiskHealthPayload:
     async def test_all_green(self, _patch_globals, monkeypatch):
         mock_http, mock_pool = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", True)
         mock_http.get.return_value = _ok_response({"pii_scanner_enabled": True})
         row = MagicMock()
         row.__getitem__ = lambda s, k: {"valid": True, "first_invalid_id": None,
@@ -195,13 +172,12 @@ class TestBuildRiskHealthPayload:
         assert payload["status"] == "info"  # circuit_breaker indicator is info
         names = {i["name"] for i in payload["indicators"]}
         assert names == {
-            "opa_reachable", "pii_scanner_status", "reranker_available",
+            "opa_reachable", "pii_scanner_status",
             "audit_chain_integrity", "feedback_score", "circuit_breaker_active",
         }
 
     async def test_critical_on_opa_down(self, _patch_globals, monkeypatch):
         mock_http, mock_pool = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", True)
 
         # OPA call fails, other calls succeed
         call_count = {"n": 0}
@@ -225,7 +201,6 @@ class TestBuildRiskHealthPayload:
 
     async def test_critical_on_broken_chain(self, _patch_globals, monkeypatch):
         mock_http, mock_pool = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", True)
         mock_http.get.return_value = _ok_response({"pii_scanner_enabled": True})
 
         row = MagicMock()
@@ -243,7 +218,6 @@ class TestBuildRiskHealthPayload:
 
     async def test_risk_register_reference_included(self, _patch_globals, monkeypatch):
         mock_http, mock_pool = _patch_globals
-        monkeypatch.setattr(server, "RERANKER_ENABLED", False)
         mock_http.get.return_value = _ok_response({"pii_scanner_enabled": True})
 
         row = MagicMock()

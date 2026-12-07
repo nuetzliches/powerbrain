@@ -71,7 +71,7 @@ class TestAuth:
 
 
 class TestSearchPipeline:
-    """Verify the ingest -> embed -> search -> rerank pipeline."""
+    """Verify the ingest -> embed -> search (ColBERT MaxSim) pipeline."""
 
     def test_search_finds_seeded_data(self, mcp_call, seeded_data):
         """Search should find the seeded public document."""

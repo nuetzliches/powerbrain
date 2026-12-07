@@ -30,15 +30,15 @@ Agent / Skill
 │  ├─ OPA Policy Check (every request)            │
 │  ├─ Circuit Breaker + Approval Queue (Art. 14)  │
 │  ├─ Qdrant Vector Search (oversampled)          │
-│  ├─ Cross-Encoder Reranking (top-k)             │
+│  ├─ ColBERT MaxSim ranking (top-k)              │
 │  ├─ Context Summarization (policy-controlled)   │
 │  ├─ Sealed Vault (PII pseudonymization)         │
 │  └─ Tamper-Evident Audit Log (Art. 12)          │
 └─────────────────────────────────────────────────┘
     │           │           │           │
     ▼           ▼           ▼           ▼
- Qdrant    PostgreSQL     OPA       Ollama/vLLM/TEI
- (vectors)  (data+vault)  (policies) (embeddings+LLM)
+ Qdrant    PostgreSQL     OPA       Embedding API + Ollama/vLLM
+ (vectors)  (data+vault)  (policies) (multivector)   (LLM)
                 │
                 ▼
          ┌──────────────┐
@@ -53,7 +53,7 @@ Agent / Skill
 
 🛡️ **Sealed Vault & Pseudonymization** — PII is detected at ingestion (Microsoft Presidio), pseudonymized with per-project salts, and stored in a dual-layer vault. Originals require HMAC-signed, time-limited tokens with purpose binding. Art. 17 deletion: remove the vault mapping and pseudonyms become irreversible.
 
-🎯 **Relevance Pipeline** — 3-stage search: Qdrant oversampling (5x candidates) → OPA policy filtering → Cross-Encoder reranking. Graceful degradation: if the reranker is down, results fall back to vector ordering.
+🎯 **Relevance Pipeline** — 3-stage search: Qdrant hybrid retrieval (BM25 + MUVERA candidates, exact ColBERT MaxSim ranking, 5x oversampling) → OPA policy filtering → top-k with optional metadata boosts. No separate reranker model.
 
 📝 **Context Summarization** — Agents can request summaries instead of raw chunks. OPA policies can enforce summarization for sensitive data (confidential = summary only, no raw text), control detail levels, or deny summarization entirely. Powered by any OpenAI-compatible LLM (Ollama, vLLM, or external).
 
@@ -75,7 +75,7 @@ Powerbrain is **not itself a high-risk AI system**, but Deployers who operate on
 | **Art. 12** — Logging | Tamper-evident audit hash chain | SHA-256 hash chain on `agent_access_log` via PostgreSQL trigger with advisory locks, append-only enforcement, checkpoint+prune retention that preserves chain continuity. Verify via `verify_audit_integrity`, export via `export_audit_log`. |
 | **Art. 13** — Transparency | Auth-required transparency endpoint | `GET /transparency` and `get_system_info` MCP tool expose active models, OPA policies, collection stats, PII scanner config, and audit integrity — with deterministic version fingerprint. |
 | **Art. 14** — Human oversight | Global kill-switch + approval queue | `POST /circuit-breaker` halts all data-retrieval tools instantly. Confidential/restricted requests from non-admin roles are intercepted into `pending_reviews`; admins decide via `review_pending`, agents poll via `get_review_status`. |
-| **Art. 15** — Accuracy & drift | Windowed feedback metrics + embedding drift detection | Per-collection baseline centroids in `embedding_reference_set`, refreshed every 5 minutes by `pb-worker`. Prometheus gauges + alerts (`QualityDrift`, `HighEmptyResultRate`, `RerankerScoreDrift`, `EmbeddingDriftDetected`), pre-provisioned `pb-accuracy` Grafana dashboard. |
+| **Art. 15** — Accuracy & drift | Windowed feedback metrics + embedding drift detection | Per-collection baseline centroids in `embedding_reference_set`, refreshed every 5 minutes by `pb-worker`. Prometheus gauges + alerts (`QualityDrift`, `HighEmptyResultRate`, `RankScoreDrift`, `EmbeddingDriftDetected`), pre-provisioned `pb-accuracy` Grafana dashboard. |
 
 The `pb-worker` maintenance container runs four APScheduler jobs: accuracy metrics refresh (5 min), pending-review timeouts (hourly), GDPR retention cleanup (daily 02:00), audit retention cleanup (daily 03:00).
 
@@ -114,13 +114,10 @@ git clone https://github.com/nuetzliches/powerbrain.git && cd powerbrain
 
 # Or manually:
 cp .env.example .env        # PG_PASSWORD comes from secrets/pg_password.txt (auto-generated)
-docker compose --profile local-llm --profile local-reranker up -d
-docker exec pb-ollama ollama pull nomic-embed-text
-for col in pb_general pb_code pb_rules; do
-  curl -s -X PUT "http://localhost:6333/collections/$col" \
-    -H 'Content-Type: application/json' \
-    -d '{"vectors":{"size":768,"distance":"Cosine"}}' && echo " → $col ✓"
-done
+# Set EMBEDDING_PROVIDER_URL (+ EMBEDDING_API_KEY) in .env: an endpoint serving
+# POST /v1/embeddings/multivector (profile sauerkraut-128-v1). Required, no local fallback.
+docker compose --profile local-llm up -d   # Ollama is only used for the LLM (summaries, L0/L1)
+# Qdrant collections are created by the ingestion service on startup.
 ```
 
 Verify everything is running:
@@ -169,10 +166,10 @@ curl http://localhost:8090/v1/chat/completions \
 
 ```
 1. Agent calls search_knowledge("GDPR deletion policy", summarize=true)
-2. Powerbrain embeds the query (nomic-embed-text via configurable provider)
-3. Qdrant returns 50 candidates (10 × 5 oversampling)
+2. Powerbrain encodes the query (ColBERT token vectors + MUVERA via the multivector endpoint, BM25 locally)
+3. Qdrant prefetches BM25 + MUVERA candidates, ranks them by exact ColBERT MaxSim → 50 results (10 × 5 oversampling)
 4. OPA filters by agent role + data classification → 30 remain
-5. Cross-Encoder reranks by query-document relevance → top 10
+5. Top 10 kept, with optional metadata boosts (`rerank_options`)
 6. OPA summarization policy: allowed? required? detail level?
 7. LLM summarizes the chunks (if applicable)
 8. Response: results + summary + policy transparency
@@ -207,7 +204,7 @@ curl http://localhost:8090/v1/chat/completions \
 
 ## 🤝 Contributing
 
-Powerbrain is open source ([Apache 2.0](LICENSE)). Contributions welcome — whether it's a new OPA policy, a better reranker model, or documentation improvements.
+Powerbrain is open source ([Apache 2.0](LICENSE)). Contributions welcome — whether it's a new OPA policy, a new source adapter, or documentation improvements.
 
 *Open source. Closed data.* 🔐
 

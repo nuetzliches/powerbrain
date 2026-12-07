@@ -42,17 +42,6 @@
       }]
     },
     {
-      "id": 4,
-      "type": "stat",
-      "title": "Reranker-Fallbacks",
-      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
-      "targets": [{
-        "datasource": "Prometheus",
-        "expr": "increase(pb_mcp_rerank_fallback_total[1h])",
-        "legendFormat": "Fallbacks/h"
-      }]
-    },
-    {
       "id": 5,
       "type": "timeseries",
       "title": "Latenz p50 / p95 / p99 – search_knowledge",
@@ -96,17 +85,6 @@
         "datasource": "Prometheus",
         "expr": "sum by(result) (rate(pb_mcp_policy_decisions_total[1m]))",
         "legendFormat": "{{result}}"
-      }]
-    },
-    {
-      "id": 8,
-      "type": "timeseries",
-      "title": "Reranker Batch-Size (p95)",
-      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 6 },
-      "targets": [{
-        "datasource": "Prometheus",
-        "expr": "histogram_quantile(0.95, rate(pb_reranker_batch_size_bucket[5m]))",
-        "legendFormat": "batch p95"
       }]
     },
     {

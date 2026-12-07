@@ -34,26 +34,13 @@ log = logging.getLogger("pb-eval")
 
 # ── Konfiguration ────────────────────────────────────────────
 POSTGRES_URL = build_postgres_url()
-MCP_BASE_URL = os.getenv("MCP_EVAL_URL", "http://mcp-server:8080")   # Direkt gegen Ingestion/Qdrant
 QDRANT_URL   = os.getenv("QDRANT_URL",   "http://qdrant:6333")
-RERANKER_URL = os.getenv("RERANKER_URL", "http://reranker:8082")
 OPA_URL      = os.getenv("OPA_URL",      "http://opa:8181")
 
-# ── Backward-compat fallback ──
-_OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
+from qdrant_client import AsyncQdrantClient  # noqa: E402
+from shared import multivector  # noqa: E402
 
-# ── Embedding provider ──
-EMBEDDING_PROVIDER_URL = os.getenv("EMBEDDING_PROVIDER_URL", _OLLAMA_URL)
-EMBEDDING_MODEL        = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
-EMBEDDING_API_KEY      = os.getenv("EMBEDDING_API_KEY", "")
-
-import sys as _sys
-_sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shared.llm_provider import EmbeddingProvider
-
-_embedding_provider = EmbeddingProvider(
-    base_url=EMBEDDING_PROVIDER_URL, api_key=EMBEDDING_API_KEY
-)
+_multivector_provider = multivector.provider_from_env()
 
 EVAL_AGENT_ID      = "eval-bot"
 EVAL_AGENT_ROLE    = "analyst"
@@ -122,11 +109,7 @@ def keyword_coverage(returned_texts: list[str], expected_keywords: list[str]) ->
     return found / len(expected_keywords)
 
 
-# ── Embedding + Suche ─────────────────────────────────────────
-
-async def embed_text(client: httpx.AsyncClient, text: str) -> list[float]:
-    return await _embedding_provider.embed(client, text, EMBEDDING_MODEL)
-
+# ── Suche ─────────────────────────────────────────────────────
 
 _opa_access_cache: dict[str, bool] = {}
 
@@ -157,52 +140,29 @@ async def check_opa_access(client: httpx.AsyncClient,
         return False
 
 
-async def search(client: httpx.AsyncClient, query: str, collection: str) -> tuple[list[str], list[str], float]:
+async def search(client: httpx.AsyncClient, qdrant, query: str,
+                 collection: str) -> tuple[list[str], list[str], float]:
     """
-    Führt vollständige Suche durch (Embed → Qdrant → Reranker).
+    Same pipeline as search_knowledge: multivector query encoding →
+    BM25 + MUVERA prefetch → ColBERT MaxSim (Qdrant) → OPA filter → top-k.
     Gibt (result_ids, result_texts, latency_ms) zurück.
     """
     t0 = time.perf_counter()
+    [vector] = await _multivector_provider.embed(client, [query], "query")
+    hits = await multivector.search(qdrant, collection, vector, None, TOP_K * OVERSAMPLE_FACTOR)
 
-    vector = await embed_text(client, query)
-
-    # Qdrant-Suche
-    resp = await client.post(
-        f"{QDRANT_URL}/collections/{collection}/points/search",
-        json={"vector": vector, "limit": TOP_K * OVERSAMPLE_FACTOR, "with_payload": True},
-    )
-    resp.raise_for_status()
-    hits = resp.json().get("result", [])
-
-    documents = [
-        {"id": str(h["id"]), "content": h["payload"].get("content", ""), "score": h["score"],
-         "metadata": {k: v for k, v in h["payload"].items() if k != "content"}}
-        for h in hits
-    ]
-
-    # OPA policy filter — remove documents the eval agent may not access
-    filtered = []
-    for doc in documents:
-        classification = doc["metadata"].get("classification", "internal")
-        allowed = await check_opa_access(client, classification)
-        if allowed:
-            filtered.append(doc)
-        else:
-            log.debug(f"OPA denied eval access to {doc['id']} ({classification})")
-    documents = filtered
-
-    # Reranking
-    try:
-        rr = await client.post(f"{RERANKER_URL}/rerank", json={
-            "query": query, "documents": documents, "top_n": TOP_K, "return_scores": True
-        })
-        rr.raise_for_status()
-        reranked = rr.json()["results"]
-        result_ids   = [r["id"] for r in reranked]
-        result_texts = [r["content"] for r in reranked]
-    except Exception:
-        result_ids   = [d["id"] for d in documents[:TOP_K]]
-        result_texts = [d["content"] for d in documents[:TOP_K]]
+    result_ids, result_texts = [], []
+    for h in hits:
+        payload = h.payload or {}
+        # OPA policy filter — remove documents the eval agent may not access
+        classification = payload.get("classification", "internal")
+        if not await check_opa_access(client, classification):
+            log.debug(f"OPA denied eval access to {h.id} ({classification})")
+            continue
+        result_ids.append(str(h.id))
+        result_texts.append(payload.get("text", payload.get("content", "")))
+        if len(result_ids) == TOP_K:
+            break
 
     latency_ms = (time.perf_counter() - t0) * 1000
     return result_ids, result_texts, latency_ms
@@ -214,6 +174,7 @@ async def run_evaluation(dry_run: bool = False,
                          collection_filter: str | None = None) -> EvalReport:
     pool = await asyncpg.create_pool(POSTGRES_URL, min_size=1, max_size=3)
 
+    qdrant = AsyncQdrantClient(url=QDRANT_URL, timeout=60)
     async with httpx.AsyncClient(timeout=60.0) as client:
         # Testset laden
         q = "SELECT * FROM eval_test_set"
@@ -237,7 +198,7 @@ async def run_evaluation(dry_run: bool = False,
 
             try:
                 returned_ids, returned_texts, latency_ms = await search(
-                    client, query, collection
+                    client, qdrant, query, collection
                 )
             except Exception as e:
                 log.warning(f"Suche fehlgeschlagen für '{query[:60]}': {e}")
@@ -266,6 +227,7 @@ async def run_evaluation(dry_run: bool = False,
         if not results:
             log.error("Keine Ergebnisse — Testset leer oder alle Suchen fehlgeschlagen")
             await pool.close()
+            await qdrant.close()
             return EvalReport(0, 0, 0, 0, 0)
 
         n = len(results)
@@ -277,11 +239,11 @@ async def run_evaluation(dry_run: bool = False,
             avg_latency_ms=round(sum(r.latency_ms for r in results) / n, 1),
             per_query=[asdict(r) for r in results],
             config={
-                "embedding_model": EMBEDDING_MODEL,
+                "embedding_model": _multivector_provider.model,
+                "retrieval": "bm25+muvera prefetch, colbert maxsim",
                 "top_k": TOP_K,
                 "oversample_factor": OVERSAMPLE_FACTOR,
                 "collection_filter": collection_filter,
-                "reranker_url": RERANKER_URL,
             },
         )
 
@@ -331,6 +293,7 @@ async def run_evaluation(dry_run: bool = False,
                         )
 
         await pool.close()
+        await qdrant.close()
         return report
 
 

@@ -262,14 +262,7 @@ class TestApprovalInterception:
         mock_pool.fetchrow.return_value = _breaker_row(active=False)
         self._approval_required(mock_http)
 
-        async def _fake_embed(text): return [0.0] * 768
-        monkeypatch.setattr(server, "embed_text", _fake_embed)
-
-        mock_qdrant = AsyncMock()
-        query_result = MagicMock()
-        query_result.points = []
-        mock_qdrant.query_points.return_value = query_result
-        monkeypatch.setattr(server, "qdrant", mock_qdrant)
+        monkeypatch.setattr(server, "vector_search", AsyncMock(return_value=[]))
 
         # No-op feedback warning so we do not need to mock pg_pool fetchrow shape
         async def _noop_fb(*args, **kwargs): return None

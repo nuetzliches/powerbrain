@@ -33,7 +33,7 @@ worker_accuracy_empty_result_rate = Gauge(
 )
 worker_accuracy_rerank_score = Gauge(
     "pb_accuracy_rerank_score",
-    "Average reranker score across feedback rows (windowed)",
+    "Average rank score (ColBERT MaxSim relative to the best hit) across feedback rows (windowed)",
     ["window", "collection"],
 )
 worker_accuracy_drift_distance = Gauge(

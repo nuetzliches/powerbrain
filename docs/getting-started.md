@@ -20,9 +20,9 @@ cd powerbrain
 
 This will:
 - Create `.env` and secrets if missing
-- Start all core services (MCP server, Qdrant, PostgreSQL, OPA, Ollama for local embeddings/LLM, Reranker)
-- Pull the embedding model
-- Create Qdrant vector collections
+- Check that `EMBEDDING_PROVIDER_URL` is set in `.env` (required: an endpoint serving `POST /v1/embeddings/multivector`, profile `sauerkraut-128-v1`; there is no local fallback)
+- Start all core services (MCP server, Qdrant, PostgreSQL, OPA, Ollama for the local LLM)
+- Let the ingestion service create the Qdrant collections on startup
 - Verify everything is healthy
 
 ## 2. Authentication
@@ -92,7 +92,7 @@ The ingestion pipeline will:
 1. Run PII detection (Microsoft Presidio)
 2. Pseudonymize any detected PII
 3. Compute quality score (Art. 10 data quality gate)
-4. Generate embeddings (nomic-embed-text)
+4. Generate embeddings (ColBERT token vectors + MUVERA via the multivector endpoint, BM25 computed locally)
 5. Create context layer abstracts (L0/L1)
 6. Store in Qdrant + PostgreSQL
 
@@ -108,10 +108,10 @@ Arguments:
 ```
 
 The search pipeline:
-1. Embeds your query
-2. Qdrant returns 25 candidates (5x oversampling)
+1. Encodes your query (ColBERT + MUVERA via the multivector endpoint, BM25 locally)
+2. Qdrant prefetches BM25 + MUVERA candidates and ranks them by exact ColBERT MaxSim, returning 25 results (5x oversampling)
 3. OPA filters by your agent role and data classification
-4. Cross-Encoder reranks by relevance
+4. Optional metadata boosts (`rerank_options`) are applied
 5. Returns the top 5 results
 
 ### With Summarization
