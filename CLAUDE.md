@@ -354,7 +354,7 @@ Sits between AI consumers and LLM providers:
 - `ProxyKeyVerifier` (`pb-proxy/auth.py`) validates against PostgreSQL `api_keys` table
 - Middleware populates ASGI `scope["state"]` with `agent_id` and `agent_role` for downstream use
 - Identity propagation: user's `pb_` key is forwarded to MCP servers (each tool call authenticated as the user)
-- Exempt paths: `/health` and `/metrics/json` bypass auth
+- Exempt path: only `/health` bypasses auth; `/metrics/json` and `/v1/models` require a `pb_` key (Prometheus exposition is served unauthenticated on the separate metrics port 9092)
 
 **Per-Provider LLM Key Management:**
 - `X-Provider-Key` header allows clients to supply their own LLM provider API key
