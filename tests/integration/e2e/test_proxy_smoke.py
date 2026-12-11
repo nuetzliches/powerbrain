@@ -13,15 +13,16 @@ import json
 import httpx
 import pytest
 
+from .conftest import PROXY_URL, _create_api_key, _delete_api_key
+
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
         os.getenv("RUN_INTEGRATION_TESTS") != "1",
         reason="Set RUN_INTEGRATION_TESTS=1 to run E2E tests",
     ),
+    pytest.mark.usefixtures("proxy_ready"),
 ]
-
-PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8090")
 
 
 # ── Helpers ──────────────────────────────────────────────────
@@ -45,21 +46,8 @@ def _proxy_request(
     )
 
 
-def _is_proxy_running() -> bool:
-    """Check if the proxy is reachable."""
-    try:
-        resp = httpx.get(f"{PROXY_URL}/health", timeout=3)
-        return resp.status_code == 200
-    except httpx.ConnectError:
-        return False
-
-
 # ── Health & Discovery ───────────────────────────────────────
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason="Proxy service not running (start with: docker compose --profile proxy up -d)",
-)
 class TestProxyHealth:
     """Basic proxy availability tests."""
 
@@ -77,8 +65,10 @@ class TestProxyHealth:
         assert data["object"] == "list"
         assert isinstance(data["data"], list)
 
-    def test_metrics_json_endpoint(self):
-        resp = _proxy_request("GET", "/metrics/json")
+    def test_metrics_json_endpoint(self, api_key):
+        # /metrics/json is behind the proxy's pb_ key auth on purpose
+        # (only /health is exempt) -- see pb-proxy/middleware.py.
+        resp = _proxy_request("GET", "/metrics/json", api_key=api_key["key"])
         assert resp.status_code == 200
         data = resp.json()
         assert data["service"] == "pb-proxy"
@@ -87,10 +77,6 @@ class TestProxyHealth:
 
 # ── Authentication ───────────────────────────────────────────
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason="Proxy service not running",
-)
 class TestProxyAuth:
     """Proxy authentication tests."""
 
@@ -129,21 +115,15 @@ class TestProxyAuth:
 
 # ── OPA Policy Integration ───────────────────────────────────
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason="Proxy service not running",
-)
 class TestProxyOPA:
     """Verify proxy OPA policy enforcement."""
 
     def test_viewer_denied_by_policy(self, wait_for_services):
         """Viewer role should be denied by OPA proxy policy."""
         import asyncio
-        import asyncpg
 
         # Create a temporary viewer key
         loop = asyncio.new_event_loop()
-        from conftest import _create_api_key, _delete_api_key
         viewer = loop.run_until_complete(_create_api_key("viewer"))
 
         try:
@@ -163,10 +143,6 @@ class TestProxyOPA:
 
 # ── Tool Injection ───────────────────────────────────────────
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason="Proxy service not running",
-)
 class TestProxyToolInjection:
     """Verify MCP tools are injected into proxy requests."""
 
