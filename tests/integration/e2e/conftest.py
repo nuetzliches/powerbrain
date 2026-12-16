@@ -31,6 +31,7 @@ QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 OPA_URL = os.getenv("OPA_URL", "http://localhost:8181")
 RERANKER_URL = os.getenv("RERANKER_URL", "http://localhost:8082")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8090")
 _pg_password = os.getenv("PG_PASSWORD", "changeme_in_production")
 POSTGRES_URL = os.getenv(
     "POSTGRES_URL",
@@ -164,6 +165,32 @@ def wait_for_services(docker_stack):
 
     if not mcp_ok:
         pytest.fail("MCP server not reachable after 60s")
+
+
+# ── Proxy (optional `proxy` profile) ─────────────────────────
+
+@pytest.fixture(scope="session")
+def proxy_ready(wait_for_services):
+    """Skip unless pb-proxy answers /health once the stack is up.
+
+    The proxy is opt-in (`--profile proxy`, or COMPOSE_PROFILES=proxy for
+    the docker_stack fixture). Checking here, after the stack has started,
+    rather than in a collection-time ``skipif`` keeps the proxy tests from
+    skipping on a fresh stack. The proxy loads its MCP tools on startup, so
+    it gets its own 60 s window after the core services are healthy.
+    """
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"{PROXY_URL}/health", timeout=3).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    pytest.skip(
+        "Proxy service not running "
+        "(start with: docker compose --profile proxy up -d)"
+    )
 
 
 # ── Qdrant Collections ──────────────────────────────────────

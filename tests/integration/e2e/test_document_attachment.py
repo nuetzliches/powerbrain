@@ -41,15 +41,17 @@ from pathlib import Path
 import httpx
 import pytest
 
+from .conftest import PROXY_URL, _create_api_key, _delete_api_key
+
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
         os.getenv("RUN_INTEGRATION_TESTS") != "1",
         reason="Set RUN_INTEGRATION_TESTS=1 to run E2E tests",
     ),
+    pytest.mark.usefixtures("proxy_ready"),
 ]
 
-PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8090")
 # pb-proxy serves Prometheus exposition on a separate standalone HTTP
 # server (proxy.py: prom_start_http_server). docker-compose maps the
 # default 9092 to the host so this URL is reachable from the test
@@ -73,18 +75,6 @@ _OVERSIZE_B64 = base64.b64encode(_OVERSIZE_BYTES).decode()
 
 
 # ── Helpers ──────────────────────────────────────────────────
-
-
-def _is_proxy_running() -> bool:
-    try:
-        return httpx.get(f"{PROXY_URL}/health", timeout=3).status_code == 200
-    except httpx.ConnectError:
-        return False
-
-
-PROXY_NOT_RUNNING_REASON = (
-    "Proxy service not running (start with: docker compose --profile proxy up -d)"
-)
 
 
 def _proxy_post(
@@ -164,10 +154,6 @@ def _scrape_counter(name: str, **label_filter: str) -> float:
 # ── OpenAI shape — POST /v1/chat/completions ───────────────
 
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason=PROXY_NOT_RUNNING_REASON,
-)
 class TestDocumentAttachmentOpenAI:
     """OpenAI ``file`` block via /v1/chat/completions."""
 
@@ -308,10 +294,6 @@ class TestDocumentAttachmentOpenAI:
 # ── Anthropic shape — POST /v1/messages ─────────────────────
 
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason=PROXY_NOT_RUNNING_REASON,
-)
 class TestDocumentAttachmentAnthropic:
     """Anthropic ``document`` block via /v1/messages.
 
@@ -376,16 +358,11 @@ class TestDocumentAttachmentAnthropic:
 # ── Auth / OPA gate ─────────────────────────────────────────
 
 
-@pytest.mark.skipif(
-    not _is_proxy_running() if os.getenv("RUN_INTEGRATION_TESTS") == "1" else True,
-    reason=PROXY_NOT_RUNNING_REASON,
-)
 class TestDocumentAttachmentAuth:
     """Viewer role is denied at the proxy OPA gate before document
     extraction runs (`pb.proxy.allow` checks role membership)."""
 
     def test_viewer_with_attachment_returns_403(self, wait_for_services):
-        from conftest import _create_api_key, _delete_api_key
 
         loop = asyncio.new_event_loop()
         viewer = loop.run_until_complete(_create_api_key("viewer"))
